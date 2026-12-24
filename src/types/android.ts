@@ -70,7 +70,7 @@ export const DEFAULT_ANDROID_CONFIG: AndroidConfig = {
   packageId: 'com.todusvpn.client',
   versionName: '1.0.0',
   versionCode: 1,
-  minSdk: 26,
+  minSdk: 29,
   targetSdk: 34,
 
   serverNumber: '53XXXXXXXX',

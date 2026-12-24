@@ -53,11 +53,11 @@ export function validateAndroidConfig(config: AndroidConfig): ValidationIssue[] 
     });
   }
 
-  if (config.minSdk < 24 || config.minSdk > config.targetSdk) {
+  if (config.minSdk < 29 || config.minSdk > config.targetSdk) {
     issues.push({
       field: 'minSdk',
       severity: 'error',
-      message: 'minSdk debe estar entre 24 y targetSdk (recomendado: 26).',
+      message: 'minSdk debe ser al menos 29 (Android 10) para compatibilidad con hev-socks5-tunnel.aar y no superar targetSdk.',
       section: 'config',
     });
   }

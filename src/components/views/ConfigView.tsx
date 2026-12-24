@@ -159,9 +159,9 @@ export function ConfigView({
                 onChange={(e) => onChange('minSdk', Number(e.target.value))}
                 className="w-full h-10 px-3 rounded-md border border-slate-300 bg-white text-sm font-mono text-slate-900 tabular-nums"
               >
-                <option value={24}>API 24 (Android 7.0)</option>
-                <option value={26}>API 26 (Android 8.0 · recomendado)</option>
-                <option value={28}>API 28 (Android 9.0)</option>
+                <option value={29}>API 29 (Android 10 · mínimo requerido)</option>
+                <option value={30}>API 30 (Android 11)</option>
+                <option value={31}>API 31 (Android 12)</option>
               </select>
             </label>
 
