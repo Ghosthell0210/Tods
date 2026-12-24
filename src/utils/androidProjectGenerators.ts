@@ -172,6 +172,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -180,6 +181,7 @@ import ${pkg}.MainActivity
 import hev.htproxy.TProxyService
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
 /**
@@ -192,6 +194,8 @@ class RtcVpnService : VpnService() {
     private var engine: RtcVpnEngine? = null
     private var tunInterface: ParcelFileDescriptor? = null
     private var tunnelThread: Thread? = null
+    private val activeSessionId = AtomicLong(0L)
+    private val tunLock = Any()
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -210,7 +214,12 @@ class RtcVpnService : VpnService() {
                 val socksPort = intent.getIntExtra(EXTRA_SOCKS_PORT, ${config.socksPort})
                 val mode = intent.getStringExtra(EXTRA_MODE).orEmpty().ifBlank { "${config.defaultMode}" }
 
-                startForeground(NOTIF_ID, buildNotification("Iniciando conexión..."))
+                val notif = buildNotification("Iniciando conexión...")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                } else {
+                    startForeground(NOTIF_ID, notif)
+                }
                 startConnection(
                     clientPhone,
                     clientSecret,
@@ -237,6 +246,7 @@ class RtcVpnService : VpnService() {
         mode: String,
     ) {
         stopAll()
+        val sessionId = activeSessionId.incrementAndGet()
         appendLog("[vpn] iniciando modo=\$mode server=\$serverPhone socks5=127.0.0.1:\$socksPort")
 
         val params = RtcVpnEngine.Params(
@@ -253,12 +263,17 @@ class RtcVpnService : VpnService() {
             context = this,
             params = params,
             onState = { state, message ->
+                if (activeSessionId.get() != sessionId) return@RtcVpnEngine
                 currentState = state
                 currentStatusText = message
                 notifyState(state, message)
                 updateNotification(message)
                 if (state == RtcVpnEngine.State.CONNECTED && mode == MODE_VPN) {
-                    startTunBridge(socksPort)
+                    thread(start = true, isDaemon = true, name = "rtcvpn-tun-start") {
+                        if (activeSessionId.get() == sessionId) {
+                            startTunBridge(socksPort)
+                        }
+                    }
                 }
                 if (state == RtcVpnEngine.State.DISCONNECTED || state == RtcVpnEngine.State.ERROR) {
                     stopTunBridge()
@@ -273,74 +288,84 @@ class RtcVpnService : VpnService() {
     }
 
     private fun startTunBridge(socksPort: Int) {
-        if (tunInterface != null) return
-        try {
-            val builder = Builder()
-                .setSession("${xmlEscape(config.appName)}")
-                .setMtu(${mtu})
-                .addAddress("198.18.0.1", 15)
-                .addRoute("0.0.0.0", 0)
-                .addDnsServer("1.1.1.1")
-                // Obligatorio: auth/XMPP/TURN deben salir por la red física, nunca por tun0
-                .addDisallowedApplication(packageName)
+        synchronized(tunLock) {
+            if (tunInterface != null) return
+            try {
+                val builder = Builder()
+                    .setSession("${config.appName.replace(/"/g, '').replace(/\\/g, '').trim() || 'ToDus VPN'}")
+                    .setMtu(${mtu})
+                    .addAddress("198.18.0.1", 15)
+                    .addRoute("0.0.0.0", 0)
+                    .addDnsServer("1.1.1.1")
+                    // Obligatorio: auth/XMPP/TURN deben salir por la red física, nunca por tun0
+                    .addDisallowedApplication(packageName)
 
-            val pfd = builder.establish()
-            if (pfd == null) {
-                appendLog("[vpn] no se pudo crear interfaz TUN (permiso revocado)")
-                return
-            }
-            tunInterface = pfd
-
-            val configFile = File(filesDir, "hev-socks5-tunnel.yml")
-            configFile.writeText(
-                """
-                tunnel:
-                  name: tun0
-                  mtu: ${mtu}
-                  multi-queue: false
-                  ipv4: 198.18.0.1
-                  ipv6: 'fc00::1'
-                  icmp: 'off'
-                socks5:
-                  address: 127.0.0.1
-                  port: \$socksPort
-                  udp: 'tcp'
-                misc:
-                  task-stack-size: 20480
-                  connect-timeout: 5000
-                  read-write-timeout: 60000
-                  log-file: stderr
-                  log-level: warn
-                """.trimIndent()
-            )
-
-            appendLog("[vpn] interfaz tun0 activa (hev-socks5-tunnel -> 127.0.0.1:\$socksPort)")
-            tunnelThread = thread(start = true, isDaemon = true, name = "hev-tunnel") {
-                try {
-                    TProxyService.TProxyStartService(configFile.absolutePath, pfd.fd)
-                } catch (e: Throwable) {
-                    appendLog("[vpn] error en hev-socks5-tunnel: \${e.message}")
+                val pfd = builder.establish()
+                if (pfd == null) {
+                    appendLog("[vpn] no se pudo crear interfaz TUN (permiso revocado)")
+                    return
                 }
+                tunInterface = pfd
+
+                val configFile = File(filesDir, "hev-socks5-tunnel.yml")
+                configFile.writeText(
+                    """
+                    tunnel:
+                      name: tun0
+                      mtu: ${mtu}
+                      multi-queue: false
+                      ipv4: 198.18.0.1
+                      ipv6: 'fc00::1'
+                      icmp: 'off'
+                    socks5:
+                      address: 127.0.0.1
+                      port: \$socksPort
+                      # Limitación conocida: LocalSocks5Server solo implementa TCP CONNECT (0x01)
+                      # porque rtcvpn_server.py reenvía únicamente TCP (asyncio.open_connection).
+                      udp: 'tcp'
+                    misc:
+                      task-stack-size: 20480
+                      connect-timeout: 5000
+                      read-write-timeout: 60000
+                      log-file: stderr
+                      log-level: warn
+                    """.trimIndent()
+                )
+
+                appendLog("[vpn] interfaz tun0 activa (hev-socks5-tunnel -> 127.0.0.1:\$socksPort)")
+                tunnelThread = thread(start = true, isDaemon = true, name = "hev-tunnel") {
+                    try {
+                        val ok = TProxyService.TProxyStartService(configFile.absolutePath, pfd.fd)
+                        appendLog("[vpn] TProxyStartService finalizó (ok=\$ok)")
+                    } catch (e: Throwable) {
+                        appendLog("[vpn] error en hev-socks5-tunnel: \${e.message}")
+                    }
+                }
+            } catch (e: Exception) {
+                appendLog("[vpn] error creando TUN: \${e.message}")
             }
-        } catch (e: Exception) {
-            appendLog("[vpn] error creando TUN: \${e.message}")
         }
     }
 
     private fun stopTunBridge() {
-        try {
-            TProxyService.TProxyStopService()
-        } catch (_: Throwable) {
+        synchronized(tunLock) {
+            try {
+                TProxyService.TProxyStopService()
+            } catch (e: Throwable) {
+                appendLog("[vpn] aviso al detener hev-socks5-tunnel: \${e.message}")
+            }
+            try {
+                tunInterface?.close()
+            } catch (e: Exception) {
+                appendLog("[vpn] aviso al cerrar tun0: \${e.message}")
+            }
+            tunInterface = null
+            tunnelThread = null
         }
-        try {
-            tunInterface?.close()
-        } catch (_: Exception) {
-        }
-        tunInterface = null
-        tunnelThread = null
     }
 
     private fun stopAll() {
+        activeSessionId.incrementAndGet()
         stopTunBridge()
         engine?.stop()
         engine = null
@@ -966,16 +991,25 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Descargar hev-socks5-tunnel.aar oficial
+      - name: Descargar y verificar hev-socks5-tunnel.aar oficial
         run: |
           mkdir -p app/libs
           AAR_URL=$(curl -fsSL --retry 3 https://api.github.com/repos/heiher/hev-socks5-tunnel/releases/latest | python3 -c "import json,sys; data=json.load(sys.stdin); print(next((a['browser_download_url'] for a in data.get('assets',[]) if a['name'].endswith('hev-socks5-tunnel.aar')), ''))")
           if [ -z "$AAR_URL" ]; then
-            echo "ERROR: No se encontró hev-socks5-tunnel.aar en el último release." >&2
+            echo "ERROR: No se encontró hev-socks5-tunnel.aar en el último release de heiher/hev-socks5-tunnel." >&2
+            echo "Descárgalo manualmente desde https://github.com/heiher/hev-socks5-tunnel/releases y súbelo a app/libs/." >&2
             exit 1
           fi
           curl -fL --retry 3 "$AAR_URL" -o app/libs/hev-socks5-tunnel.aar
+          unzip -t app/libs/hev-socks5-tunnel.aar >/dev/null
+          python3 -c "import zipfile,sys; z=zipfile.ZipFile('app/libs/hev-socks5-tunnel.aar'); c=zipfile.ZipFile(z.open('classes.jar')); ok='hev/htproxy/TProxyService.class' in c.namelist(); print('TProxyService.class encontrado:', ok); sys.exit(0 if ok else 1)"
           ls -lh app/libs/hev-socks5-tunnel.aar
+
+      - name: Aceptar licencias Android SDK
+        run: |
+          if [ -n "\${ANDROID_HOME:-}" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          fi
 
       - name: Configurar Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
@@ -983,7 +1017,7 @@ jobs:
           gradle-version: "8.7"
 
       - name: Compilar Debug APK
-        run: gradle assembleDebug --no-daemon${signSteps}
+        run: gradle assembleDebug --no-daemon --stacktrace${signSteps}
 
       - name: Subir artefacto APK
         uses: actions/upload-artifact@v4

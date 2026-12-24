@@ -90,7 +90,7 @@ export function ConfigView({
       ) : (
         <div className="rounded-lg border border-teal-200 bg-teal-50/60 px-4 py-3 flex items-center gap-2.5 text-sm text-teal-900">
           <CheckCircle2 className="w-4 h-4 text-teal-700 shrink-0" aria-hidden="true" />
-          <span>Configuración válida. Puedes descargar el proyecto Android y compilarlo en GitHub.</span>
+          <span>Validación estática correcta. La compilación real de Kotlin, Gradle y el APK se ejecuta en GitHub Actions.</span>
         </div>
       )}
 
