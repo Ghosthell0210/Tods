@@ -6,44 +6,32 @@
 import {useEffect, useMemo, useState} from 'react';
 import {Check, Download, Menu} from 'lucide-react';
 import {NAV_ITEMS, Sidebar} from './components/Sidebar';
-import {DockerView} from './components/views/DockerView';
-import {GithubView} from './components/views/GithubView';
-import {InstallerView} from './components/views/InstallerView';
-import {NetworkTurnView} from './components/views/NetworkTurnView';
-import {OverviewConfigView} from './components/views/OverviewConfigView';
-import {SystemdView} from './components/views/SystemdView';
-import {WizardView} from './components/views/WizardView';
+import {ConfigView} from './components/views/ConfigView';
+import {GithubActionsView} from './components/views/GithubActionsView';
+import {InstallGuideView} from './components/views/InstallGuideView';
+import {NativeUiView} from './components/views/NativeUiView';
+import {ProtocolCodeView} from './components/views/ProtocolCodeView';
 import {
-  CHECKLIST_ITEMS,
-  DEFAULT_CONFIG,
-  DeployConfig,
-  SectionId,
-} from './types/deploy';
-import {downloadArtifactsZip} from './utils/download';
-import {
-  generateAllArtifacts,
-  generateQuickGuideText,
-} from './utils/generators';
-import {validateConfig} from './utils/validation';
+  ANDROID_CHECKLIST,
+  AndroidConfig,
+  AndroidSectionId,
+  DEFAULT_ANDROID_CONFIG,
+} from './types/android';
+import {generateAllAndroidFiles} from './utils/androidProjectGenerators';
+import {validateAndroidConfig} from './utils/androidValidation';
+import {downloadAndroidProjectZip} from './utils/download';
 
-const CONFIG_STORAGE_KEY = 'rtcvpn_deploy_config_v1';
-const CHECKLIST_STORAGE_KEY = 'rtcvpn_deploy_checklist_v1';
+const CONFIG_STORAGE_KEY = 'todus_vpn_android_config_v1';
+const CHECKLIST_STORAGE_KEY = 'todus_vpn_android_checklist_v1';
 
-function loadInitialConfig(): DeployConfig {
+function loadInitialConfig(): AndroidConfig {
   try {
     const raw = window.localStorage.getItem(CONFIG_STORAGE_KEY);
-    if (!raw) return DEFAULT_CONFIG;
-    const parsed = JSON.parse(raw) as Partial<DeployConfig>;
-    return {
-      ...DEFAULT_CONFIG,
-      ...parsed,
-      endpoints:
-        Array.isArray(parsed.endpoints) && parsed.endpoints.length > 0
-          ? parsed.endpoints
-          : DEFAULT_CONFIG.endpoints,
-    };
+    if (!raw) return DEFAULT_ANDROID_CONFIG;
+    const parsed = JSON.parse(raw) as Partial<AndroidConfig>;
+    return {...DEFAULT_ANDROID_CONFIG, ...parsed};
   } catch {
-    return DEFAULT_CONFIG;
+    return DEFAULT_ANDROID_CONFIG;
   }
 }
 
@@ -53,7 +41,7 @@ function loadInitialChecklist(): string[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    const validIds = new Set(CHECKLIST_ITEMS.map((item) => item.id));
+    const validIds = new Set(ANDROID_CHECKLIST.map((item) => item.id));
     return parsed.filter((id): id is string => typeof id === 'string' && validIds.has(id));
   } catch {
     return [];
@@ -61,9 +49,9 @@ function loadInitialChecklist(): string[] {
 }
 
 export default function App() {
-  const [config, setConfig] = useState<DeployConfig>(loadInitialConfig);
+  const [config, setConfig] = useState<AndroidConfig>(loadInitialConfig);
   const [completedSteps, setCompletedSteps] = useState<string[]>(loadInitialChecklist);
-  const [activeSection, setActiveSection] = useState<SectionId>('asistente');
+  const [activeSection, setActiveSection] = useState<AndroidSectionId>('config');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [zipState, setZipState] = useState<'idle' | 'building' | 'done' | 'error'>('idle');
 
@@ -83,17 +71,15 @@ export default function App() {
     }
   }, [completedSteps]);
 
-  const issues = useMemo(() => validateConfig(config), [config]);
+  const issues = useMemo(() => validateAndroidConfig(config), [config]);
 
   const issueCountBySection = useMemo(() => {
-    const map: Record<SectionId, {errors: number; warnings: number}> = {
-      asistente: {errors: 0, warnings: 0},
-      parametros: {errors: 0, warnings: 0},
-      systemd: {errors: 0, warnings: 0},
-      instalador: {errors: 0, warnings: 0},
-      red: {errors: 0, warnings: 0},
-      docker: {errors: 0, warnings: 0},
+    const map: Record<AndroidSectionId, {errors: number; warnings: number}> = {
+      config: {errors: 0, warnings: 0},
+      protocolo: {errors: 0, warnings: 0},
+      interfaz: {errors: 0, warnings: 0},
       github: {errors: 0, warnings: 0},
+      guia: {errors: 0, warnings: 0},
     };
     for (const issue of issues) {
       if (issue.severity === 'error') {
@@ -105,9 +91,9 @@ export default function App() {
     return map;
   }, [issues]);
 
-  const handleFieldChange = <K extends keyof DeployConfig>(
+  const handleFieldChange = <K extends keyof AndroidConfig>(
     key: K,
-    value: DeployConfig[K],
+    value: AndroidConfig[K],
   ) => {
     setConfig((prev) => ({...prev, [key]: value}));
   };
@@ -118,13 +104,13 @@ export default function App() {
     );
   };
 
-  const handleSelectSection = (section: SectionId) => {
+  const handleSelectSection = (section: AndroidSectionId) => {
     setActiveSection(section);
     window.scrollTo({top: 0, behavior: 'auto'});
   };
 
   const handleResetAll = () => {
-    setConfig(DEFAULT_CONFIG);
+    setConfig(DEFAULT_ANDROID_CONFIG);
     setCompletedSteps([]);
     try {
       window.localStorage.removeItem(CONFIG_STORAGE_KEY);
@@ -137,13 +123,12 @@ export default function App() {
   const handleDownloadZip = async () => {
     setZipState('building');
     try {
-      const artifacts = generateAllArtifacts(config);
-      const guide = generateQuickGuideText(config);
-      const slug = (config.githubRepo.trim() || 'rtcvpn-server').replace(
+      const files = generateAllAndroidFiles(config);
+      const slug = (config.githubRepo.trim() || 'todus-vpn-android').replace(
         /[^a-zA-Z0-9._-]/g,
         '-',
       );
-      await downloadArtifactsZip(`${slug}-despliegue.zip`, artifacts, guide);
+      await downloadAndroidProjectZip(`${slug}.zip`, files);
       setZipState('done');
       window.setTimeout(() => setZipState('idle'), 2200);
     } catch {
@@ -160,7 +145,7 @@ export default function App() {
         activeSection={activeSection}
         onSelect={handleSelectSection}
         completedCount={completedSteps.length}
-        totalChecklist={CHECKLIST_ITEMS.length}
+        totalChecklist={ANDROID_CHECKLIST.length}
         issueCountBySection={issueCountBySection}
         onResetAll={handleResetAll}
         mobileOpen={mobileMenuOpen}
@@ -181,7 +166,7 @@ export default function App() {
 
             <div className="flex items-center gap-2 text-sm min-w-0">
               <span className="hidden sm:inline text-slate-500 whitespace-nowrap">
-                Despliegue VPS
+                Proyecto Android
               </span>
               <span className="hidden sm:inline text-slate-300" aria-hidden="true">
                 /
@@ -202,7 +187,7 @@ export default function App() {
               {zipState === 'done' ? (
                 <>
                   <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Paquete descargado</span>
+                  <span>ZIP descargado</span>
                 </>
               ) : zipState === 'error' ? (
                 <span>Error al generar ZIP</span>
@@ -212,7 +197,7 @@ export default function App() {
                   <span>
                     {zipState === 'building'
                       ? 'Generando...'
-                      : 'Descargar paquete (.zip)'}
+                      : 'Descargar proyecto (.zip)'}
                   </span>
                 </>
               )}
@@ -221,19 +206,8 @@ export default function App() {
         </header>
 
         <main className="flex-1 px-4 sm:px-6 lg:px-8 py-8 max-w-5xl w-full mx-auto">
-          {activeSection === 'asistente' ? (
-            <WizardView
-              config={config}
-              completedSteps={completedSteps}
-              onChange={handleFieldChange}
-              onToggleStep={handleToggleStep}
-              onNavigate={handleSelectSection}
-              onDownloadZip={handleDownloadZip}
-            />
-          ) : null}
-
-          {activeSection === 'parametros' ? (
-            <OverviewConfigView
+          {activeSection === 'config' ? (
+            <ConfigView
               config={config}
               issues={issues}
               completedSteps={completedSteps}
@@ -243,32 +217,28 @@ export default function App() {
             />
           ) : null}
 
-          {activeSection === 'systemd' ? (
-            <SystemdView config={config} onChange={handleFieldChange} />
-          ) : null}
+          {activeSection === 'protocolo' ? <ProtocolCodeView config={config} /> : null}
 
-          {activeSection === 'instalador' ? (
-            <InstallerView config={config} onChange={handleFieldChange} />
-          ) : null}
-
-          {activeSection === 'red' ? (
-            <NetworkTurnView config={config} onChange={handleFieldChange} />
-          ) : null}
-
-          {activeSection === 'docker' ? (
-            <DockerView config={config} onChange={handleFieldChange} />
-          ) : null}
+          {activeSection === 'interfaz' ? <NativeUiView config={config} /> : null}
 
           {activeSection === 'github' ? (
-            <GithubView config={config} onChange={handleFieldChange} />
+            <GithubActionsView config={config} onChange={handleFieldChange} />
+          ) : null}
+
+          {activeSection === 'guia' ? (
+            <InstallGuideView
+              config={config}
+              onChange={handleFieldChange}
+              onDownloadZip={handleDownloadZip}
+            />
           ) : null}
         </main>
 
         <footer className="border-t border-slate-200 px-4 sm:px-6 lg:px-8 py-4 text-xs text-slate-500">
           <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-2">
-            <span>Generación local en el navegador · Ningún dato se envía a servidores externos.</span>
+            <span>Generación local en el navegador · Sin credenciales en el código.</span>
             <span className="font-mono tabular-nums">
-              {config.distro === 'ubuntu' ? 'Ubuntu' : 'Debian'} · systemd · Python {config.pythonMinVersion}+
+              Kotlin · VpnService · WebRTC 1.3.10 · GitHub Actions
             </span>
           </div>
         </footer>

@@ -1,5 +1,5 @@
 import JSZip from 'jszip';
-import {GeneratedArtifact} from '../types/deploy';
+import {GeneratedFile} from '../types/android';
 
 export async function copyTextToClipboard(text: string): Promise<boolean> {
   if (navigator.clipboard && window.isSecureContext) {
@@ -40,20 +40,15 @@ export function downloadTextFile(filename: string, content: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export async function downloadArtifactsZip(
+export async function downloadAndroidProjectZip(
   zipFilename: string,
-  artifacts: GeneratedArtifact[],
-  quickGuideText: string,
+  files: GeneratedFile[],
 ): Promise<void> {
   const zip = new JSZip();
 
-  for (const artifact of artifacts) {
-    zip.file(artifact.zipPath, artifact.content, {
-      unixPermissions: artifact.executable ? '755' : '644',
-    });
+  for (const file of files) {
+    zip.file(file.zipPath, file.content, {unixPermissions: '644'});
   }
-
-  zip.file('GUIA_RAPIDA.txt', quickGuideText, {unixPermissions: '644'});
 
   const blob = await zip.generateAsync({
     type: 'blob',
