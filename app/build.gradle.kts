@@ -7,12 +7,15 @@ android {
     namespace = "com.todusvpn.client"
     compileSdk = 34
 
+    val appVersionCode = System.getenv("APP_VERSION_CODE")?.trim()?.toIntOrNull()?.takeIf { it > 0 } ?: 1
+    val appVersionName = System.getenv("APP_VERSION_NAME")?.trim()?.takeIf { it.isNotEmpty() } ?: "1.0.0"
+
     defaultConfig {
         applicationId = "com.todusvpn.client"
         minSdk = 29
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
     }
 
     splits {

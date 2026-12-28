@@ -69,7 +69,23 @@ jobs:
           echo "KEY_ALIAS=$ANDROID_KEY_ALIAS" >> "$GITHUB_ENV"
           echo "KEY_PASSWORD=$ANDROID_KEY_PASSWORD" >> "$GITHUB_ENV"
           echo "Secrets y keystore validados."
+      - name: Calcular versión automática
+        id: version
+        run: |
+          set -euo pipefail
+          code="${GITHUB_RUN_NUMBER:-1}"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            name="${GITHUB_REF_NAME#v}"
+          else
+            name="1.0.${code}"
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "Versión compilada: $name ($code)" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Compilar APKs optimizados por ABI con firma permanente
+        env:
+          APP_VERSION_CODE: ${{ steps.version.outputs.code }}
+          APP_VERSION_NAME: ${{ steps.version.outputs.name }}
         run: |
           set -euo pipefail
           gradle assembleRelease --no-daemon --stacktrace
