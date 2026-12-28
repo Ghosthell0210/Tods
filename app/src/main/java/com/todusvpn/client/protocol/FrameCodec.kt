@@ -26,8 +26,11 @@ object FrameCodec {
         val payload: ByteArray,
     )
 
-    fun encode(type: Byte, sid: Long, payload: ByteArray = ByteArray(0)): ByteArray {
-        val len = payload.size.coerceAtMost(MAX_PAYLOAD)
+    fun encode(type: Byte, sid: Long, payload: ByteArray = ByteArray(0)): ByteArray =
+        encode(type, sid, payload, payload.size)
+
+    fun encode(type: Byte, sid: Long, payload: ByteArray, length: Int): ByteArray {
+        val len = length.coerceIn(0, payload.size.coerceAtMost(MAX_PAYLOAD))
         val buf = ByteBuffer.allocate(HEADER_SIZE + len).order(ByteOrder.BIG_ENDIAN)
         buf.put(type)
         buf.putInt((sid and 0xFFFFFFFFL).toInt())

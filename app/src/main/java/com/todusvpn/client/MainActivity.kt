@@ -1,6 +1,9 @@
 package com.todusvpn.client
 
 import android.Manifest
+import android.animation.AnimatorSet
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -9,23 +12,32 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.drawable.Drawable
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
+import android.view.HapticFeedbackConstants
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.view.animation.AccelerateDecelerateInterpolator
 import android.widget.BaseAdapter
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ProgressBar
-import android.widget.RadioButton
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -36,11 +48,18 @@ import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.google.android.material.bottomnavigation.BottomNavigationView
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.button.MaterialButtonToggleGroup
+import com.google.android.material.chip.ChipGroup
 import com.google.android.material.switchmaterial.SwitchMaterial
+import com.google.android.material.textfield.TextInputEditText
 import com.todusvpn.client.vpn.RtcVpnEngine
 import com.todusvpn.client.vpn.RtcVpnService
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.Locale
+import java.util.UUID
 import kotlin.concurrent.thread
 
 class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
@@ -50,45 +69,75 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
         val icon: Drawable,
     )
 
-    private lateinit var txtModeBadge: TextView
-    private lateinit var btnThemeMode: MaterialButton
-    private lateinit var viewStatusDot: View
+    private data class ServerProfile(
+        val id: String,
+        val alias: String,
+        val serverPhone: String,
+    )
+
+    private enum class LogFilter {
+        ALL, VPN, RTC, XMPP, NET, ERR
+    }
+
+    // Navigation & Tabs
+    private lateinit var bottomNav: BottomNavigationView
+    private lateinit var tabVpn: LinearLayout
+    private lateinit var tabSettings: ScrollView
+    private lateinit var tabLogs: LinearLayout
+
+    // Tab 1: VPN
+    private lateinit var txtTcpNote: TextView
+    private lateinit var imgNetworkIcon: ImageView
+    private lateinit var txtNetworkLabel: TextView
+    private lateinit var btnActiveProfile: MaterialButton
+    private lateinit var toggleModeQuick: MaterialButtonToggleGroup
+    private lateinit var viewPulseRing: View
+    private lateinit var btnConnectCircle: FrameLayout
+    private lateinit var txtCircleAction: TextView
     private lateinit var txtStatus: TextView
     private lateinit var txtTimer: TextView
-    private lateinit var btnToggle: MaterialButton
     private lateinit var txtTx: TextView
+    private lateinit var txtTxRate: TextView
     private lateinit var txtRx: TextView
+    private lateinit var txtRxRate: TextView
     private lateinit var txtRtt: TextView
     private lateinit var txtStreams: TextView
 
-    private lateinit var headerConfig: LinearLayout
-    private lateinit var txtConfigSummary: TextView
-    private lateinit var txtConfigToggle: TextView
-    private lateinit var contentConfig: LinearLayout
-    private lateinit var inputClientPhone: EditText
-    private lateinit var inputClientSecret: EditText
-    private lateinit var inputServerPhone: EditText
-    private lateinit var inputSocksPort: EditText
-    private lateinit var radioVpn: RadioButton
-    private lateinit var radioSocks5: RadioButton
+    // Tab 2: Ajustes
+    private lateinit var btnAddProfile: MaterialButton
+    private lateinit var containerProfiles: LinearLayout
+    private lateinit var inputClientPhone: TextInputEditText
+    private lateinit var inputClientSecret: TextInputEditText
+    private lateinit var inputSocksPort: TextInputEditText
     private lateinit var switchAutoReconnect: SwitchMaterial
     private lateinit var switchVerifyTls: SwitchMaterial
     private lateinit var btnExcludedApps: MaterialButton
+    private lateinit var btnBatteryOpt: MaterialButton
+    private lateinit var toggleThemeMode: MaterialButtonToggleGroup
 
-    private lateinit var headerLogs: LinearLayout
-    private lateinit var txtLastLog: TextView
-    private lateinit var txtLogsToggle: TextView
-    private lateinit var contentLogs: LinearLayout
+    // Tab 3: Logs
+    private lateinit var txtLogCount: TextView
     private lateinit var btnCopyLogs: MaterialButton
+    private lateinit var btnShareLogs: MaterialButton
     private lateinit var btnClearLogs: MaterialButton
+    private lateinit var chipGroupLogFilter: ChipGroup
     private lateinit var txtLogs: TextView
     private lateinit var scrollLogs: ScrollView
 
     private val prefs by lazy { getSharedPreferences("todus_vpn_prefs", MODE_PRIVATE) }
+    private var profiles: MutableList<ServerProfile> = mutableListOf()
+    private var activeProfileId: String = ""
     private var excludedPackages: MutableSet<String> = mutableSetOf()
-    private var configExpanded = true
-    private var logsExpanded = false
-    private var themeMode = THEME_SYSTEM
+    private var selectedMode: String = RtcVpnService.MODE_VPN
+    private var themeMode: Int = THEME_SYSTEM
+    private var currentFilter: LogFilter = LogFilter.ALL
+    private var isUpdatingControls = false
+    private var isStarted = false
+    private var pulseAnimator: AnimatorSet? = null
+    private var lastHapticState: RtcVpnEngine.State = RtcVpnService.currentState
+    private var uiNetCallback: ConnectivityManager.NetworkCallback? = null
+    private var renderedTotalCount = 0
+    private var renderedFilteredCount = 0
 
     private val vpnPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -116,57 +165,103 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
         loadSavedFields()
         setupListeners()
         requestNotificationPermissionIfNeeded()
+
+        val initialTab = savedInstanceState?.getInt(KEY_ACTIVE_TAB)
+            ?: prefs.getInt(KEY_ACTIVE_TAB, R.id.nav_vpn)
+        showTab(initialTab)
+        bottomNav.selectedItemId = initialTab
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(KEY_ACTIVE_TAB, bottomNav.selectedItemId)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshBatteryButton()
+    }
+
+    override fun onPause() {
+        saveFields()
+        super.onPause()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        isStarted = true
+        lastHapticState = RtcVpnService.currentState
+        RtcVpnService.addListener(this)
+        registerUiNetworkMonitor()
+        updateUi(RtcVpnService.currentState, RtcVpnService.currentStatusText, emitHaptic = false)
+        updateMetricsUi(RtcVpnService.currentMetrics)
+        renderLogs(scrollToBottom = true)
+    }
+
+    override fun onStop() {
+        isStarted = false
+        stopPulseAnimation()
+        unregisterUiNetworkMonitor()
+        RtcVpnService.removeListener(this)
+        super.onStop()
     }
 
     private fun bindViews() {
-        txtModeBadge = findViewById(R.id.txtModeBadge)
-        btnThemeMode = findViewById(R.id.btnThemeMode)
-        viewStatusDot = findViewById(R.id.viewStatusDot)
+        bottomNav = findViewById(R.id.bottomNav)
+        tabVpn = findViewById(R.id.tabVpn)
+        tabSettings = findViewById(R.id.tabSettings)
+        tabLogs = findViewById(R.id.tabLogs)
+
+        txtTcpNote = findViewById(R.id.txtTcpNote)
+        imgNetworkIcon = findViewById(R.id.imgNetworkIcon)
+        txtNetworkLabel = findViewById(R.id.txtNetworkLabel)
+        btnActiveProfile = findViewById(R.id.btnActiveProfile)
+        toggleModeQuick = findViewById(R.id.toggleModeQuick)
+        viewPulseRing = findViewById(R.id.viewPulseRing)
+        btnConnectCircle = findViewById(R.id.btnConnectCircle)
+        txtCircleAction = findViewById(R.id.txtCircleAction)
         txtStatus = findViewById(R.id.txtStatus)
         txtTimer = findViewById(R.id.txtTimer)
-        btnToggle = findViewById(R.id.btnToggle)
         txtTx = findViewById(R.id.txtTx)
+        txtTxRate = findViewById(R.id.txtTxRate)
         txtRx = findViewById(R.id.txtRx)
+        txtRxRate = findViewById(R.id.txtRxRate)
         txtRtt = findViewById(R.id.txtRtt)
         txtStreams = findViewById(R.id.txtStreams)
 
-        headerConfig = findViewById(R.id.headerConfig)
-        txtConfigSummary = findViewById(R.id.txtConfigSummary)
-        txtConfigToggle = findViewById(R.id.txtConfigToggle)
-        contentConfig = findViewById(R.id.contentConfig)
+        btnAddProfile = findViewById(R.id.btnAddProfile)
+        containerProfiles = findViewById(R.id.containerProfiles)
         inputClientPhone = findViewById(R.id.inputClientPhone)
         inputClientSecret = findViewById(R.id.inputClientSecret)
-        inputServerPhone = findViewById(R.id.inputServerPhone)
         inputSocksPort = findViewById(R.id.inputSocksPort)
-        radioVpn = findViewById(R.id.radioVpn)
-        radioSocks5 = findViewById(R.id.radioSocks5)
         switchAutoReconnect = findViewById(R.id.switchAutoReconnect)
         switchVerifyTls = findViewById(R.id.switchVerifyTls)
         btnExcludedApps = findViewById(R.id.btnExcludedApps)
+        btnBatteryOpt = findViewById(R.id.btnBatteryOpt)
+        toggleThemeMode = findViewById(R.id.toggleThemeMode)
 
-        headerLogs = findViewById(R.id.headerLogs)
-        txtLastLog = findViewById(R.id.txtLastLog)
-        txtLogsToggle = findViewById(R.id.txtLogsToggle)
-        contentLogs = findViewById(R.id.contentLogs)
+        txtLogCount = findViewById(R.id.txtLogCount)
         btnCopyLogs = findViewById(R.id.btnCopyLogs)
+        btnShareLogs = findViewById(R.id.btnShareLogs)
         btnClearLogs = findViewById(R.id.btnClearLogs)
+        chipGroupLogFilter = findViewById(R.id.chipGroupLogFilter)
         txtLogs = findViewById(R.id.txtLogs)
         scrollLogs = findViewById(R.id.scrollLogs)
     }
 
     private fun setupListeners() {
-        btnThemeMode.setOnClickListener {
-            themeMode = when (themeMode) {
-                THEME_SYSTEM -> THEME_LIGHT
-                THEME_LIGHT -> THEME_DARK
-                else -> THEME_SYSTEM
+        bottomNav.setOnItemSelectedListener { item ->
+            showTab(item.itemId)
+            prefs.edit().putInt(KEY_ACTIVE_TAB, item.itemId).apply()
+            when (item.itemId) {
+                R.id.nav_vpn -> updateModeNote()
+                R.id.nav_logs -> renderLogs(scrollToBottom = true)
             }
-            prefs.edit().putInt("theme_mode", themeMode).apply()
-            updateThemeButtonLabel()
-            applyNightMode(themeMode)
+            true
         }
 
-        btnToggle.setOnClickListener {
+        btnConnectCircle.setOnClickListener { view ->
+            performTapHaptic(view)
             val st = RtcVpnService.currentState
             if (st == RtcVpnEngine.State.CONNECTED ||
                 st == RtcVpnEngine.State.CONNECTING ||
@@ -178,181 +273,404 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
             }
         }
 
-        headerConfig.setOnClickListener {
-            configExpanded = !configExpanded
-            prefs.edit().putBoolean("config_expanded", configExpanded).apply()
-            applyConfigVisibility()
+        btnActiveProfile.setOnClickListener {
+            showQuickProfilePicker()
         }
 
-        headerLogs.setOnClickListener {
-            logsExpanded = !logsExpanded
-            prefs.edit().putBoolean("logs_expanded", logsExpanded).apply()
-            applyLogsVisibility()
+        toggleModeQuick.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked || isUpdatingControls) return@addOnButtonCheckedListener
+            val newMode = if (checkedId == R.id.btnModeSocks) {
+                RtcVpnService.MODE_SOCKS5
+            } else {
+                RtcVpnService.MODE_VPN
+            }
+            if (newMode != selectedMode) {
+                selectedMode = newMode
+                prefs.edit().putString("mode", selectedMode).apply()
+                updateModeNote()
+                if (isVpnActive(RtcVpnService.currentState)) {
+                    Toast.makeText(
+                        this,
+                        "Modo cambiado. Desconecta y vuelve a conectar para aplicar.",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
         }
 
-        radioVpn.setOnCheckedChangeListener { _, _ -> updateModeSummary() }
-        radioSocks5.setOnCheckedChangeListener { _, _ -> updateModeSummary() }
+        btnAddProfile.setOnClickListener {
+            showProfileEditDialog(existing = null)
+        }
 
         btnExcludedApps.setOnClickListener {
             showExcludedAppsDialog()
         }
 
+        btnBatteryOpt.setOnClickListener {
+            requestBatteryOptimizationExemption()
+        }
+
+        switchAutoReconnect.setOnCheckedChangeListener { _, checked ->
+            if (!isUpdatingControls) {
+                prefs.edit().putBoolean("auto_reconnect", checked).apply()
+            }
+        }
+
+        switchVerifyTls.setOnCheckedChangeListener { _, checked ->
+            if (!isUpdatingControls) {
+                prefs.edit().putBoolean("verify_tls", checked).apply()
+            }
+        }
+
+        toggleThemeMode.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked || isUpdatingControls) return@addOnButtonCheckedListener
+            val chosen = when (checkedId) {
+                R.id.btnThemeLight -> THEME_LIGHT
+                R.id.btnThemeDark -> THEME_DARK
+                else -> THEME_SYSTEM
+            }
+            if (chosen != themeMode) {
+                themeMode = chosen
+                prefs.edit()
+                    .putInt("theme_mode", themeMode)
+                    .putInt(KEY_ACTIVE_TAB, bottomNav.selectedItemId)
+                    .apply()
+                applyNightMode(themeMode)
+            }
+        }
+
+        chipGroupLogFilter.setOnCheckedStateChangeListener { _, checkedIds ->
+            val id = checkedIds.firstOrNull() ?: R.id.chipLogAll
+            currentFilter = when (id) {
+                R.id.chipLogVpn -> LogFilter.VPN
+                R.id.chipLogRtc -> LogFilter.RTC
+                R.id.chipLogXmpp -> LogFilter.XMPP
+                R.id.chipLogNet -> LogFilter.NET
+                R.id.chipLogErr -> LogFilter.ERR
+                else -> LogFilter.ALL
+            }
+            renderLogs(scrollToBottom = true)
+        }
+
         btnCopyLogs.setOnClickListener {
-            val text = RtcVpnService.getLogs().joinToString("\n")
-            if (text.isBlank()) {
+            val filtered = getFilteredLogs()
+            if (filtered.isEmpty()) {
                 Toast.makeText(this, "No hay logs para copiar", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
+            val safeText = RtcVpnService.maskSensitiveForExport(filtered.joinToString("\n"))
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            cm.setPrimaryClip(ClipData.newPlainText("ToDus VPN logs", text))
-            Toast.makeText(this, "Logs copiados", Toast.LENGTH_SHORT).show()
+            cm.setPrimaryClip(ClipData.newPlainText("ToDus VPN logs", safeText))
+            Toast.makeText(this, "Logs copiados (tokens enmascarados)", Toast.LENGTH_SHORT).show()
+        }
+
+        btnShareLogs.setOnClickListener {
+            val filtered = getFilteredLogs()
+            if (filtered.isEmpty()) {
+                Toast.makeText(this, "No hay logs para enviar", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val safeText = RtcVpnService.maskSensitiveForExport(filtered.joinToString("\n"))
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "ToDus VPN - Registro")
+                putExtra(Intent.EXTRA_TEXT, safeText)
+            }
+            startActivity(Intent.createChooser(sendIntent, "Compartir logs"))
         }
 
         btnClearLogs.setOnClickListener {
             RtcVpnService.clearLogs()
-            txtLogs.text = ""
-            txtLastLog.text = "Sin eventos todavía"
+            renderLogs(scrollToBottom = false)
         }
     }
 
-    override fun onStart() {
-        super.onStart()
-        RtcVpnService.addListener(this)
-        updateUi(RtcVpnService.currentState, RtcVpnService.currentStatusText)
-        updateMetricsUi(RtcVpnService.currentMetrics)
-        val logs = RtcVpnService.getLogs()
-        txtLogs.text = logs.joinToString("\n")
-        txtLastLog.text = logs.lastOrNull() ?: "Sin eventos todavía"
-        if (logsExpanded) {
-            scrollLogs.post { scrollLogs.fullScroll(ScrollView.FOCUS_DOWN) }
-        }
-    }
-
-    override fun onStop() {
-        RtcVpnService.removeListener(this)
-        super.onStop()
+    private fun showTab(tabId: Int) {
+        tabVpn.visibility = if (tabId == R.id.nav_vpn) View.VISIBLE else View.GONE
+        tabSettings.visibility = if (tabId == R.id.nav_settings) View.VISIBLE else View.GONE
+        tabLogs.visibility = if (tabId == R.id.nav_logs) View.VISIBLE else View.GONE
     }
 
     private fun loadSavedFields() {
-        inputClientPhone.setText(prefs.getString("client_phone", ""))
-        inputClientSecret.setText(prefs.getString("client_secret", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
-        inputServerPhone.setText(prefs.getString("server_phone", "53XXXXXXXX"))
-        inputSocksPort.setText(prefs.getInt("socks_port", 1080).toString())
+        isUpdatingControls = true
+        try {
+            inputClientPhone.setText(prefs.getString("client_phone", ""))
+            inputClientSecret.setText(
+                prefs.getString("client_secret", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            )
+            inputSocksPort.setText(prefs.getInt("socks_port", 1080).toString())
 
-        val mode = prefs.getString("mode", RtcVpnService.MODE_VPN)
-        if (mode == RtcVpnService.MODE_SOCKS5) {
-            radioSocks5.isChecked = true
-        } else {
-            radioVpn.isChecked = true
+            selectedMode = prefs.getString("mode", RtcVpnService.MODE_VPN)
+                .orEmpty()
+                .ifBlank { RtcVpnService.MODE_VPN }
+            toggleModeQuick.check(
+                if (selectedMode == RtcVpnService.MODE_SOCKS5) R.id.btnModeSocks else R.id.btnModeVpn
+            )
+
+            switchAutoReconnect.isChecked = prefs.getBoolean("auto_reconnect", true)
+            switchVerifyTls.isChecked = prefs.getBoolean("verify_tls", false)
+            excludedPackages = prefs.getStringSet("excluded_apps", emptySet())
+                ?.toMutableSet()
+                ?: mutableSetOf()
+
+            toggleThemeMode.check(
+                when (themeMode) {
+                    THEME_LIGHT -> R.id.btnThemeLight
+                    THEME_DARK -> R.id.btnThemeDark
+                    else -> R.id.btnThemeAuto
+                }
+            )
+
+            loadProfiles()
+            renderProfiles()
+            updateExcludedButtonLabel()
+            updateModeNote()
+            refreshBatteryButton()
+        } finally {
+            isUpdatingControls = false
         }
-
-        switchAutoReconnect.isChecked = prefs.getBoolean("auto_reconnect", true)
-        switchVerifyTls.isChecked = prefs.getBoolean("verify_tls", false)
-        excludedPackages = prefs.getStringSet("excluded_apps", emptySet())
-            ?.toMutableSet()
-            ?: mutableSetOf()
-
-        configExpanded = prefs.getBoolean("config_expanded", true)
-        logsExpanded = prefs.getBoolean("logs_expanded", false)
-
-        updateThemeButtonLabel()
-        updateExcludedButtonLabel()
-        updateModeSummary()
-        applyConfigVisibility()
-        applyLogsVisibility()
     }
 
     private fun saveFields() {
-        val port = inputSocksPort.text.toString().toIntOrNull() ?: 1080
+        val port = inputSocksPort.text?.toString()?.toIntOrNull() ?: 1080
+        val active = getActiveProfile()
         prefs.edit()
-            .putString("client_phone", inputClientPhone.text.toString().trim())
-            .putString("client_secret", inputClientSecret.text.toString().trim())
-            .putString("server_phone", inputServerPhone.text.toString().trim())
+            .putString("client_phone", inputClientPhone.text?.toString().orEmpty().trim())
+            .putString("client_secret", inputClientSecret.text?.toString().orEmpty().trim())
+            .putString("server_phone", active?.serverPhone ?: "53XXXXXXXX")
             .putInt("socks_port", port)
-            .putString("mode", if (radioSocks5.isChecked) RtcVpnService.MODE_SOCKS5 else RtcVpnService.MODE_VPN)
+            .putString("mode", selectedMode)
             .putBoolean("auto_reconnect", switchAutoReconnect.isChecked)
             .putBoolean("verify_tls", switchVerifyTls.isChecked)
             .putStringSet("excluded_apps", excludedPackages.toSet())
             .apply()
+        saveProfiles()
     }
 
-    private fun applyNightMode(mode: Int) {
-        val target = when (mode) {
-            THEME_LIGHT -> AppCompatDelegate.MODE_NIGHT_NO
-            THEME_DARK -> AppCompatDelegate.MODE_NIGHT_YES
-            else -> AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
+    private fun loadProfiles() {
+        val raw = prefs.getString(KEY_PROFILES_JSON, null)
+        val parsed = mutableListOf<ServerProfile>()
+        if (!raw.isNullOrBlank()) {
+            try {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    val id = obj.optString("id").ifBlank { UUID.randomUUID().toString() }
+                    val alias = obj.optString("alias").ifBlank { "Servidor ${i + 1}" }
+                    val phone = obj.optString("serverPhone").trim()
+                    if (phone.isNotBlank()) {
+                        parsed.add(ServerProfile(id, alias, phone))
+                    }
+                }
+            } catch (e: Exception) {
+                android.util.Log.w("MainActivity", "JSON de perfiles inválido; se reconstruye: ${e.message}")
+            }
         }
-        if (AppCompatDelegate.getDefaultNightMode() != target) {
-            AppCompatDelegate.setDefaultNightMode(target)
+        if (parsed.isEmpty()) {
+            val legacyPhone = prefs.getString("server_phone", "53XXXXXXXX").orEmpty().trim()
+                .ifBlank { "53XXXXXXXX" }
+            parsed.add(ServerProfile(UUID.randomUUID().toString(), "Principal", legacyPhone))
         }
+        profiles = parsed
+        val savedActiveId = prefs.getString(KEY_ACTIVE_PROFILE_ID, "").orEmpty()
+        activeProfileId = profiles.firstOrNull { it.id == savedActiveId }?.id ?: profiles.first().id
+        saveProfiles()
     }
 
-    private fun syncSystemBarIcons() {
-        val isDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-            Configuration.UI_MODE_NIGHT_YES
-        val ctrl = WindowInsetsControllerCompat(window, window.decorView)
-        ctrl.isAppearanceLightStatusBars = !isDark
-        ctrl.isAppearanceLightNavigationBars = !isDark
-    }
-
-    private fun updateThemeButtonLabel() {
-        btnThemeMode.text = when (themeMode) {
-            THEME_LIGHT -> "Tema: Claro"
-            THEME_DARK -> "Tema: Oscuro"
-            else -> "Tema: Auto"
+    private fun saveProfiles() {
+        val arr = JSONArray()
+        for (p in profiles) {
+            arr.put(
+                JSONObject()
+                    .put("id", p.id)
+                    .put("alias", p.alias)
+                    .put("serverPhone", p.serverPhone)
+            )
         }
+        val active = profiles.firstOrNull { it.id == activeProfileId } ?: profiles.firstOrNull()
+        prefs.edit()
+            .putString(KEY_PROFILES_JSON, arr.toString())
+            .putString(KEY_ACTIVE_PROFILE_ID, active?.id.orEmpty())
+            .putString("server_phone", active?.serverPhone ?: "53XXXXXXXX")
+            .apply()
     }
 
-    private fun updateExcludedButtonLabel() {
-        btnExcludedApps.text = "Apps excluidas (${excludedPackages.size})"
-    }
+    private fun getActiveProfile(): ServerProfile? =
+        profiles.firstOrNull { it.id == activeProfileId } ?: profiles.firstOrNull()
 
-    private fun updateModeSummary() {
-        val modeLabel = if (radioSocks5.isChecked) "SOCKS5 local" else "VPN sistema"
-        val port = inputSocksPort.text.toString().toIntOrNull() ?: 1080
-        txtModeBadge.text = if (radioSocks5.isChecked) {
-            "Modo SOCKS5 (127.0.0.1:$port) · solo TCP"
+    private fun renderProfiles() {
+        val active = getActiveProfile()
+        btnActiveProfile.text = if (active != null) {
+            "${active.alias} · ${active.serverPhone}"
         } else {
-            "Modo VPN · solo TCP"
+            "Servidor: --"
         }
-        txtConfigSummary.text = "$modeLabel · ${excludedPackages.size} excluidas"
+
+        containerProfiles.removeAllViews()
+        val inflater = LayoutInflater.from(this)
+        val activeColor = ContextCompat.getColor(this, R.color.brand_teal)
+        val inactiveColor = ContextCompat.getColor(this, R.color.state_disconnected)
+
+        for ((index, profile) in profiles.withIndex()) {
+            val row = inflater.inflate(R.layout.item_profile, containerProfiles, false)
+            if (index > 0) {
+                val lp = row.layoutParams as LinearLayout.LayoutParams
+                lp.topMargin = (8 * resources.displayMetrics.density).toInt()
+                row.layoutParams = lp
+            }
+            val dot = row.findViewById<View>(R.id.viewProfileDot)
+            val txtAlias = row.findViewById<TextView>(R.id.txtProfileAlias)
+            val txtPhone = row.findViewById<TextView>(R.id.txtProfilePhone)
+            val btnEdit = row.findViewById<MaterialButton>(R.id.btnProfileEdit)
+            val btnDelete = row.findViewById<MaterialButton>(R.id.btnProfileDelete)
+
+            val isActive = profile.id == activeProfileId
+            ViewCompat.setBackgroundTintList(
+                dot,
+                ColorStateList.valueOf(if (isActive) activeColor else inactiveColor),
+            )
+            txtAlias.text = if (isActive) "${profile.alias} (activo)" else profile.alias
+            txtPhone.text = profile.serverPhone
+
+            row.setOnClickListener {
+                activeProfileId = profile.id
+                saveProfiles()
+                renderProfiles()
+                if (isVpnActive(RtcVpnService.currentState)) {
+                    Toast.makeText(
+                        this,
+                        "Perfil seleccionado. Reconecta para usar ${profile.alias}.",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
+
+            btnEdit.setOnClickListener {
+                showProfileEditDialog(existing = profile)
+            }
+
+            btnDelete.isEnabled = profiles.size > 1
+            btnDelete.alpha = if (profiles.size > 1) 1f else 0.4f
+            btnDelete.setOnClickListener {
+                if (profiles.size <= 1) return@setOnClickListener
+                profiles.removeAll { it.id == profile.id }
+                if (activeProfileId == profile.id) {
+                    activeProfileId = profiles.first().id
+                }
+                saveProfiles()
+                renderProfiles()
+            }
+
+            containerProfiles.addView(row)
+        }
     }
 
-    private fun applyConfigVisibility() {
-        contentConfig.visibility = if (configExpanded) View.VISIBLE else View.GONE
-        txtConfigToggle.text = if (configExpanded) "Ocultar" else "Mostrar"
+    private fun showQuickProfilePicker() {
+        val labels = profiles.map { "${it.alias} (${it.serverPhone})" }.toTypedArray()
+        val currentIdx = profiles.indexOfFirst { it.id == activeProfileId }.coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle("Elegir servidor del socio")
+            .setSingleChoiceItems(labels, currentIdx) { dialog, which ->
+                val chosen = profiles[which]
+                activeProfileId = chosen.id
+                saveProfiles()
+                renderProfiles()
+                dialog.dismiss()
+                if (isVpnActive(RtcVpnService.currentState)) {
+                    Toast.makeText(
+                        this,
+                        "Perfil activo: ${chosen.alias}. Reconecta para aplicar.",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
+            .setNeutralButton("Administrar") { _, _ ->
+                bottomNav.selectedItemId = R.id.nav_settings
+            }
+            .setNegativeButton("Cerrar", null)
+            .show()
     }
 
-    private fun applyLogsVisibility() {
-        contentLogs.visibility = if (logsExpanded) View.VISIBLE else View.GONE
-        txtLogsToggle.text = if (logsExpanded) "Ocultar" else "Mostrar"
-        if (logsExpanded) {
-            scrollLogs.post { scrollLogs.fullScroll(ScrollView.FOCUS_DOWN) }
+    private fun showProfileEditDialog(existing: ServerProfile?) {
+        val view = LayoutInflater.from(this).inflate(R.layout.dialog_profile_edit, null)
+        val inputAlias = view.findViewById<TextInputEditText>(R.id.inputProfileAlias)
+        val inputPhone = view.findViewById<TextInputEditText>(R.id.inputProfilePhone)
+        if (existing != null) {
+            inputAlias.setText(existing.alias)
+            inputPhone.setText(existing.serverPhone)
         }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(if (existing == null) "Nuevo perfil" else "Editar perfil")
+            .setView(view)
+            .setNegativeButton("Cancelar", null)
+            .setPositiveButton("Guardar", null)
+            .create()
+
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val alias = inputAlias.text?.toString().orEmpty().trim()
+                val phone = inputPhone.text?.toString().orEmpty().trim()
+                if (alias.isBlank()) {
+                    inputAlias.error = "Escribe un alias"
+                    return@setOnClickListener
+                }
+                if (!PHONE_REGEX.matches(phone)) {
+                    inputPhone.error = "10 dígitos empezando con 53"
+                    return@setOnClickListener
+                }
+                if (existing == null) {
+                    val created = ServerProfile(UUID.randomUUID().toString(), alias, phone)
+                    profiles.add(created)
+                    activeProfileId = created.id
+                } else {
+                    val idx = profiles.indexOfFirst { it.id == existing.id }
+                    if (idx >= 0) {
+                        profiles[idx] = existing.copy(alias = alias, serverPhone = phone)
+                    }
+                }
+                saveProfiles()
+                renderProfiles()
+                dialog.dismiss()
+            }
+        }
+        dialog.show()
     }
 
     private fun prepareAndStart() {
-        val clientPhone = inputClientPhone.text.toString().trim()
-        val serverPhone = inputServerPhone.text.toString().trim()
-        val port = inputSocksPort.text.toString().toIntOrNull() ?: -1
+        val clientPhone = inputClientPhone.text?.toString().orEmpty().trim()
+        val clientSecret = inputClientSecret.text?.toString().orEmpty().trim()
+        val serverPhone = getActiveProfile()?.serverPhone.orEmpty().trim()
+        val port = inputSocksPort.text?.toString()?.toIntOrNull() ?: -1
 
         if (!PHONE_REGEX.matches(clientPhone)) {
+            bottomNav.selectedItemId = R.id.nav_settings
+            inputClientPhone.requestFocus()
             Toast.makeText(this, "Tu número debe tener 10 dígitos empezando con 53", Toast.LENGTH_SHORT).show()
             return
         }
+        if (clientSecret.isBlank()) {
+            bottomNav.selectedItemId = R.id.nav_settings
+            inputClientSecret.requestFocus()
+            Toast.makeText(this, "Introduce tu secreto de autenticación", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (!PHONE_REGEX.matches(serverPhone)) {
-            Toast.makeText(this, "El número del socio debe tener 10 dígitos empezando con 53", Toast.LENGTH_SHORT).show()
+            bottomNav.selectedItemId = R.id.nav_settings
+            Toast.makeText(this, "Configura un número válido del socio (53XXXXXXXX)", Toast.LENGTH_SHORT).show()
             return
         }
         if (port !in 1024..65535) {
+            bottomNav.selectedItemId = R.id.nav_settings
+            inputSocksPort.requestFocus()
             Toast.makeText(this, "Puerto SOCKS5 inválido (1024-65535)", Toast.LENGTH_SHORT).show()
             return
         }
 
         saveFields()
-        updateModeSummary()
+        updateModeNote()
 
-        if (radioVpn.isChecked) {
+        if (selectedMode == RtcVpnService.MODE_VPN) {
             val prep = VpnService.prepare(this)
             if (prep != null) {
                 vpnPermissionLauncher.launch(prep)
@@ -363,19 +681,17 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
     }
 
     private fun startServiceWithInputs() {
+        val serverPhone = getActiveProfile()?.serverPhone.orEmpty().trim()
         val intent = Intent(this, RtcVpnService::class.java).apply {
             action = RtcVpnService.ACTION_START
-            putExtra(RtcVpnService.EXTRA_CLIENT_PHONE, inputClientPhone.text.toString().trim())
-            putExtra(RtcVpnService.EXTRA_CLIENT_SECRET, inputClientSecret.text.toString().trim())
-            putExtra(RtcVpnService.EXTRA_SERVER_PHONE, inputServerPhone.text.toString().trim())
+            putExtra(RtcVpnService.EXTRA_CLIENT_PHONE, inputClientPhone.text?.toString().orEmpty().trim())
+            putExtra(RtcVpnService.EXTRA_CLIENT_SECRET, inputClientSecret.text?.toString().orEmpty().trim())
+            putExtra(RtcVpnService.EXTRA_SERVER_PHONE, serverPhone)
             putExtra(RtcVpnService.EXTRA_CLIENT_SUFFIX, "_Android")
             putExtra(RtcVpnService.EXTRA_SERVER_SUFFIX, "_Server")
             putExtra(RtcVpnService.EXTRA_VERIFY_TLS, switchVerifyTls.isChecked)
-            putExtra(RtcVpnService.EXTRA_SOCKS_PORT, inputSocksPort.text.toString().toIntOrNull() ?: 1080)
-            putExtra(
-                RtcVpnService.EXTRA_MODE,
-                if (radioSocks5.isChecked) RtcVpnService.MODE_SOCKS5 else RtcVpnService.MODE_VPN,
-            )
+            putExtra(RtcVpnService.EXTRA_SOCKS_PORT, inputSocksPort.text?.toString()?.toIntOrNull() ?: 1080)
+            putExtra(RtcVpnService.EXTRA_MODE, selectedMode)
             putExtra(RtcVpnService.EXTRA_AUTO_RECONNECT, switchAutoReconnect.isChecked)
             putStringArrayListExtra(RtcVpnService.EXTRA_EXCLUDED_APPS, ArrayList(excludedPackages))
         }
@@ -387,6 +703,169 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
             action = RtcVpnService.ACTION_STOP
         }
         startService(intent)
+    }
+
+    private fun refreshBatteryButton() {
+        val pm = getSystemService(PowerManager::class.java)
+        val ignoring = pm?.isIgnoringBatteryOptimizations(packageName) == true
+        if (ignoring) {
+            btnBatteryOpt.text = "Ahorro de batería: desactivado (óptimo)"
+            btnBatteryOpt.setTextColor(ContextCompat.getColor(this, R.color.brand_teal))
+        } else {
+            btnBatteryOpt.text = "Desactivar ahorro de batería"
+            btnBatteryOpt.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
+        }
+    }
+
+    private fun requestBatteryOptimizationExemption() {
+        val pm = getSystemService(PowerManager::class.java)
+        if (pm?.isIgnoringBatteryOptimizations(packageName) == true) {
+            Toast.makeText(this, "La app ya está excluida del ahorro de batería", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (_: Exception) {
+                Toast.makeText(this, "No se pudo abrir el ajuste de batería", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun registerUiNetworkMonitor() {
+        unregisterUiNetworkMonitor()
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        refreshPhysicalNetworkBadge(cm)
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                runOnUiThread {
+                    if (isStarted && !isFinishing && !isDestroyed) refreshPhysicalNetworkBadge(cm)
+                }
+            }
+            override fun onLost(network: Network) {
+                runOnUiThread {
+                    if (isStarted && !isFinishing && !isDestroyed) refreshPhysicalNetworkBadge(cm)
+                }
+            }
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                runOnUiThread {
+                    if (isStarted && !isFinishing && !isDestroyed) refreshPhysicalNetworkBadge(cm)
+                }
+            }
+        }
+        try {
+            cm.registerNetworkCallback(request, cb)
+            uiNetCallback = cb
+        } catch (_: Exception) {
+            refreshPhysicalNetworkBadge(cm)
+        }
+    }
+
+    private fun unregisterUiNetworkMonitor() {
+        val cb = uiNetCallback ?: return
+        uiNetCallback = null
+        try {
+            getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
+        } catch (_: Exception) {
+            // Ya liberado
+        }
+    }
+
+    private fun refreshPhysicalNetworkBadge(cm: ConnectivityManager) {
+        var hasWifi = false
+        var hasCell = false
+        var hasOther = false
+        @Suppress("DEPRECATION")
+        for (net in cm.allNetworks) {
+            val caps = cm.getNetworkCapabilities(net) ?: continue
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue
+            when {
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> hasWifi = true
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> hasCell = true
+                else -> hasOther = true
+            }
+        }
+        val (label, iconRes, tintRes) = when {
+            hasWifi -> Triple("Wi-Fi", R.drawable.ic_wifi, R.color.brand_teal)
+            hasCell -> Triple("Datos", R.drawable.ic_cell, R.color.state_connecting)
+            hasOther -> Triple("Red", R.drawable.ic_wifi, R.color.brand_teal)
+            else -> Triple("Sin red", R.drawable.ic_offline, R.color.state_error)
+        }
+        txtNetworkLabel.text = label
+        imgNetworkIcon.setImageResource(iconRes)
+        val tint = ContextCompat.getColor(this, tintRes)
+        imgNetworkIcon.imageTintList = ColorStateList.valueOf(tint)
+        txtNetworkLabel.setTextColor(tint)
+    }
+
+    private fun startPulseAnimation(color: Int) {
+        ViewCompat.setBackgroundTintList(viewPulseRing, ColorStateList.valueOf(color))
+        if (pulseAnimator?.isRunning == true) return
+        val sx = ObjectAnimator.ofFloat(viewPulseRing, View.SCALE_X, 0.92f, 1.24f).apply {
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.RESTART
+        }
+        val sy = ObjectAnimator.ofFloat(viewPulseRing, View.SCALE_Y, 0.92f, 1.24f).apply {
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.RESTART
+        }
+        val alpha = ObjectAnimator.ofFloat(viewPulseRing, View.ALPHA, 0.72f, 0f).apply {
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.RESTART
+        }
+        pulseAnimator = AnimatorSet().apply {
+            playTogether(sx, sy, alpha)
+            duration = 1200L
+            interpolator = AccelerateDecelerateInterpolator()
+            start()
+        }
+    }
+
+    private fun stopPulseAnimation() {
+        pulseAnimator?.cancel()
+        pulseAnimator = null
+        viewPulseRing.alpha = 0f
+        viewPulseRing.scaleX = 1f
+        viewPulseRing.scaleY = 1f
+    }
+
+    private fun performTapHaptic(view: View) {
+        val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            HapticFeedbackConstants.CONFIRM
+        } else {
+            HapticFeedbackConstants.VIRTUAL_KEY
+        }
+        view.performHapticFeedback(code)
+    }
+
+    private fun performStateHaptic(state: RtcVpnEngine.State) {
+        if (state == lastHapticState) return
+        lastHapticState = state
+        val code = when (state) {
+            RtcVpnEngine.State.CONNECTED -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                HapticFeedbackConstants.CONFIRM
+            } else {
+                HapticFeedbackConstants.LONG_PRESS
+            }
+            RtcVpnEngine.State.ERROR -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                HapticFeedbackConstants.REJECT
+            } else {
+                HapticFeedbackConstants.LONG_PRESS
+            }
+            RtcVpnEngine.State.DISCONNECTED -> HapticFeedbackConstants.VIRTUAL_KEY
+            else -> return
+        }
+        btnConnectCircle.performHapticFeedback(code)
     }
 
     private fun showExcludedAppsDialog() {
@@ -404,19 +883,34 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
             txtCount.text = "${tempSelected.size} seleccionada(s) · no pasarán por tun0"
         }
 
+        class AppViewHolder(view: View) {
+            val icon: ImageView = view.findViewById(R.id.imgAppIcon)
+            val name: TextView = view.findViewById(R.id.txtAppName)
+            val pkg: TextView = view.findViewById(R.id.txtAppPackage)
+            val check: CheckBox = view.findViewById(R.id.checkAppExcluded)
+        }
+
         val adapter = object : BaseAdapter() {
             override fun getCount(): Int = filteredApps.size
             override fun getItem(position: Int): AppEntry = filteredApps[position]
             override fun getItemId(position: Int): Long = position.toLong()
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                val row = convertView ?: LayoutInflater.from(parent.context)
-                    .inflate(R.layout.item_excluded_app, parent, false)
+                val row: View
+                val holder: AppViewHolder
+                if (convertView == null) {
+                    row = LayoutInflater.from(parent.context)
+                        .inflate(R.layout.item_excluded_app, parent, false)
+                    holder = AppViewHolder(row)
+                    row.tag = holder
+                } else {
+                    row = convertView
+                    holder = row.tag as AppViewHolder
+                }
                 val entry = filteredApps[position]
-                row.findViewById<ImageView>(R.id.imgAppIcon).setImageDrawable(entry.icon)
-                row.findViewById<TextView>(R.id.txtAppName).text = entry.label
-                row.findViewById<TextView>(R.id.txtAppPackage).text = entry.packageName
-                row.findViewById<CheckBox>(R.id.checkAppExcluded).isChecked =
-                    tempSelected.contains(entry.packageName)
+                holder.icon.setImageDrawable(entry.icon)
+                holder.name.text = entry.label
+                holder.pkg.text = entry.packageName
+                holder.check.isChecked = tempSelected.contains(entry.packageName)
                 return row
             }
         }
@@ -459,7 +953,6 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
                 excludedPackages.clear()
                 prefs.edit().putStringSet("excluded_apps", emptySet()).apply()
                 updateExcludedButtonLabel()
-                updateModeSummary()
                 Toast.makeText(this, "Se limpiaron las apps excluidas", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("Cancelar", null)
@@ -467,19 +960,17 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
                 excludedPackages = tempSelected
                 prefs.edit().putStringSet("excluded_apps", excludedPackages.toSet()).apply()
                 updateExcludedButtonLabel()
-                updateModeSummary()
                 if (RtcVpnService.currentState == RtcVpnEngine.State.CONNECTED) {
                     Toast.makeText(this, "Guardado. Reconecta para aplicar al túnel.", Toast.LENGTH_SHORT).show()
                 }
             }
             .create()
-
         dialog.show()
 
         thread(start = true, isDaemon = true, name = "load-launchable-apps") {
             val loaded = loadLaunchableApps()
             runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (isFinishing || isDestroyed || !dialog.isShowing) return@runOnUiThread
                 allApps = loaded
                 progress.visibility = View.GONE
                 listView.visibility = View.VISIBLE
@@ -512,6 +1003,80 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
             .sortedBy { it.label.lowercase(Locale.ROOT) }
     }
 
+    private fun applyNightMode(mode: Int) {
+        val target = when (mode) {
+            THEME_LIGHT -> AppCompatDelegate.MODE_NIGHT_NO
+            THEME_DARK -> AppCompatDelegate.MODE_NIGHT_YES
+            else -> AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
+        }
+        if (AppCompatDelegate.getDefaultNightMode() != target) {
+            AppCompatDelegate.setDefaultNightMode(target)
+        }
+    }
+
+    private fun syncSystemBarIcons() {
+        val isDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val ctrl = WindowInsetsControllerCompat(window, window.decorView)
+        ctrl.isAppearanceLightStatusBars = !isDark
+        ctrl.isAppearanceLightNavigationBars = !isDark
+    }
+
+    private fun updateExcludedButtonLabel() {
+        btnExcludedApps.text = "Apps excluidas (${excludedPackages.size})"
+    }
+
+    private fun updateModeNote() {
+        val port = inputSocksPort.text?.toString()?.toIntOrNull() ?: 1080
+        txtTcpNote.text = if (selectedMode == RtcVpnService.MODE_SOCKS5) {
+            "SOCKS5 127.0.0.1:$port · solo TCP"
+        } else {
+            "Túnel WebRTC · solo TCP"
+        }
+    }
+
+    private fun isVpnActive(state: RtcVpnEngine.State): Boolean =
+        state == RtcVpnEngine.State.CONNECTED ||
+            state == RtcVpnEngine.State.CONNECTING ||
+            state == RtcVpnEngine.State.RECONNECTING
+
+    private fun matchesLogFilter(line: String, filter: LogFilter): Boolean {
+        val lower = line.lowercase(Locale.ROOT)
+        return when (filter) {
+            LogFilter.ALL -> true
+            LogFilter.VPN -> lower.startsWith("[vpn]") || lower.startsWith("[socks5]")
+            LogFilter.RTC -> lower.startsWith("[rtc]") || lower.startsWith("[pc]") ||
+                lower.startsWith("[dc]") || lower.startsWith("[turn]") || lower.startsWith("[sig]")
+            LogFilter.XMPP -> lower.startsWith("[xmpp]") || lower.startsWith("[auth]")
+            LogFilter.NET -> lower.startsWith("[net]")
+            LogFilter.ERR -> lower.startsWith("[err]") || lower.contains("error") ||
+                lower.contains("fallo") || lower.contains("falló") || lower.contains("inválid")
+        }
+    }
+
+    private fun getFilteredLogs(): List<String> =
+        RtcVpnService.getLogs().filter { matchesLogFilter(it, currentFilter) }
+
+    private fun updateLogCountLabel(filteredCount: Int, totalCount: Int) {
+        txtLogCount.text = if (currentFilter == LogFilter.ALL) {
+            "$totalCount líneas"
+        } else {
+            "$filteredCount / $totalCount líneas"
+        }
+    }
+
+    private fun renderLogs(scrollToBottom: Boolean) {
+        val all = RtcVpnService.getLogs()
+        val filtered = if (currentFilter == LogFilter.ALL) all else all.filter { matchesLogFilter(it, currentFilter) }
+        renderedTotalCount = all.size
+        renderedFilteredCount = filtered.size
+        updateLogCountLabel(renderedFilteredCount, renderedTotalCount)
+        txtLogs.text = filtered.joinToString("\n")
+        if (scrollToBottom && tabLogs.visibility == View.VISIBLE) {
+            scrollLogs.post { scrollLogs.fullScroll(ScrollView.FOCUS_DOWN) }
+        }
+    }
+
     private fun requestNotificationPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
@@ -523,7 +1088,7 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
     }
 
     override fun onStateChanged(state: RtcVpnEngine.State, text: String) {
-        runOnUiThread { updateUi(state, text) }
+        runOnUiThread { updateUi(state, text, emitHaptic = true) }
     }
 
     override fun onMetricsUpdated(metrics: RtcVpnService.MetricsSnapshot) {
@@ -532,42 +1097,67 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
 
     override fun onLogAppended(line: String) {
         runOnUiThread {
-            txtLastLog.text = line
-            txtLogs.append(if (txtLogs.text.isEmpty()) line else "\n$line")
-            if (logsExpanded) {
-                scrollLogs.post { scrollLogs.fullScroll(ScrollView.FOCUS_DOWN) }
+            if (!isStarted || isFinishing || isDestroyed) return@runOnUiThread
+            val total = RtcVpnService.getLogCount()
+            if (tabLogs.visibility == View.VISIBLE) {
+                if (total == renderedTotalCount + 1 && total <= RtcVpnService.MAX_LOG_LINES) {
+                    renderedTotalCount = total
+                    if (matchesLogFilter(line, currentFilter)) {
+                        if (renderedFilteredCount == 0) {
+                            txtLogs.text = line
+                        } else {
+                            txtLogs.append("\n$line")
+                        }
+                        renderedFilteredCount++
+                        scrollLogs.post { scrollLogs.fullScroll(ScrollView.FOCUS_DOWN) }
+                    }
+                    updateLogCountLabel(renderedFilteredCount, renderedTotalCount)
+                } else {
+                    renderLogs(scrollToBottom = true)
+                }
+            } else {
+                txtLogCount.text = "$total líneas"
             }
         }
     }
 
-    private fun updateUi(state: RtcVpnEngine.State, text: String) {
+    private fun updateUi(state: RtcVpnEngine.State, text: String, emitHaptic: Boolean) {
         txtStatus.text = text
-        val active = state == RtcVpnEngine.State.CONNECTED ||
-            state == RtcVpnEngine.State.CONNECTING ||
-            state == RtcVpnEngine.State.RECONNECTING
-        btnToggle.text = if (active) "Desconectar" else "Conectar"
-
-        val stateColorRes = when (state) {
+        val circleColorRes = when (state) {
             RtcVpnEngine.State.CONNECTED -> R.color.state_connected
             RtcVpnEngine.State.CONNECTING, RtcVpnEngine.State.RECONNECTING -> R.color.state_connecting
             RtcVpnEngine.State.ERROR -> R.color.state_error
             RtcVpnEngine.State.DISCONNECTED -> R.color.state_disconnected
         }
-        val stateColor = ContextCompat.getColor(this, stateColorRes)
-        ViewCompat.setBackgroundTintList(viewStatusDot, ColorStateList.valueOf(stateColor))
+        val circleColor = ContextCompat.getColor(this, circleColorRes)
+        ViewCompat.setBackgroundTintList(btnConnectCircle, ColorStateList.valueOf(circleColor))
 
-        val btnColorRes = when (state) {
-            RtcVpnEngine.State.CONNECTED, RtcVpnEngine.State.CONNECTING, RtcVpnEngine.State.RECONNECTING -> R.color.state_error
-            RtcVpnEngine.State.ERROR, RtcVpnEngine.State.DISCONNECTED -> R.color.brand_teal
+        txtCircleAction.text = when (state) {
+            RtcVpnEngine.State.CONNECTED -> "Conectado"
+            RtcVpnEngine.State.CONNECTING -> "Conectando"
+            RtcVpnEngine.State.RECONNECTING -> "Reintento"
+            RtcVpnEngine.State.ERROR -> "Reintentar"
+            RtcVpnEngine.State.DISCONNECTED -> "Conectar"
         }
-        btnToggle.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this, btnColorRes))
+
+        if (isStarted && (state == RtcVpnEngine.State.CONNECTING || state == RtcVpnEngine.State.RECONNECTING)) {
+            startPulseAnimation(circleColor)
+        } else {
+            stopPulseAnimation()
+        }
+
+        if (emitHaptic) {
+            performStateHaptic(state)
+        }
     }
 
     private fun updateMetricsUi(m: RtcVpnService.MetricsSnapshot) {
         txtTx.text = RtcVpnService.formatBytes(m.txBytes)
         txtRx.text = RtcVpnService.formatBytes(m.rxBytes)
+        txtTxRate.text = RtcVpnService.formatRate(m.txRateBps)
+        txtRxRate.text = RtcVpnService.formatRate(m.rxRateBps)
         txtRtt.text = if (m.rttMs >= 0L) "${m.rttMs} ms" else "--"
-        txtStreams.text = m.activeStreams.toString()
+        txtStreams.text = "${m.activeStreams} TCP"
 
         if (m.connectedSinceMs > 0L) {
             val elapsedSec = ((SystemClock.elapsedRealtime() - m.connectedSinceMs) / 1000L).coerceAtLeast(0L)
@@ -584,6 +1174,9 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
         private const val THEME_SYSTEM = 0
         private const val THEME_LIGHT = 1
         private const val THEME_DARK = 2
+        private const val KEY_ACTIVE_TAB = "active_tab_id"
+        private const val KEY_PROFILES_JSON = "server_profiles_json"
+        private const val KEY_ACTIVE_PROFILE_ID = "active_profile_id"
         private val PHONE_REGEX = Regex("^53\\d{8}$")
     }
 }

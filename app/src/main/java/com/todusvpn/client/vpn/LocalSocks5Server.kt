@@ -21,7 +21,7 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class LocalSocks5Server(
     private val port: Int,
-    private val sendFrame: (type: Byte, sid: Long, payload: ByteArray) -> Boolean,
+    private val sendFrame: (type: Byte, sid: Long, payload: ByteArray, length: Int) -> Boolean,
     private val log: (String) -> Unit,
 ) : Closeable {
     private data class OpenResult(val ok: Boolean, val error: String = "")
@@ -30,13 +30,19 @@ class LocalSocks5Server(
         val socket: Socket,
         val output: OutputStream,
         val openFuture: CompletableFuture<OpenResult> = CompletableFuture(),
+        val outputLock: Any = Any(),
+        var replySent: Boolean = false,
+        var earlyDataBytes: Int = 0,
+        val earlyData: ArrayList<ByteArray> = ArrayList(),
         @Volatile var closed: Boolean = false,
     )
 
     @Volatile
     private var running = false
     private var serverSocket: ServerSocket? = null
-    private val executor = Executors.newCachedThreadPool()
+    private val executor = Executors.newCachedThreadPool { r ->
+        Thread(r, "socks5-worker").apply { isDaemon = true }
+    }
     private val nextSid = AtomicLong(1L)
     private val streams = ConcurrentHashMap<Long, StreamState>()
     private val txBytes = AtomicLong(0L)
@@ -90,9 +96,20 @@ class LocalSocks5Server(
                 val st = streams[frame.sid] ?: return
                 if (st.closed) return
                 try {
-                    st.output.write(frame.payload)
-                    st.output.flush()
-                    rxBytes.addAndGet(frame.payload.size.toLong())
+                    synchronized(st.outputLock) {
+                        if (st.closed) return
+                        if (!st.replySent) {
+                            if (st.earlyDataBytes + frame.payload.size > MAX_EARLY_DATA_BYTES) {
+                                throw IllegalStateException("Buffer previo a SOCKS5 lleno")
+                            }
+                            st.earlyData.add(frame.payload)
+                            st.earlyDataBytes += frame.payload.size
+                        } else {
+                            st.output.write(frame.payload)
+                            st.output.flush()
+                            rxBytes.addAndGet(frame.payload.size.toLong())
+                        }
+                    }
                 } catch (_: Exception) {
                     closeStream(frame.sid, notifyRemote = true)
                 }
@@ -177,10 +194,12 @@ class LocalSocks5Server(
             val state = StreamState(client, output)
             streams[sid] = state
 
+            val targetBytes = target.toByteArray(StandardCharsets.UTF_8)
             val sentOpen = sendFrame(
                 FrameCodec.TYPE_OPEN,
                 sid,
-                target.toByteArray(StandardCharsets.UTF_8),
+                targetBytes,
+                targetBytes.size,
             )
             if (!sentOpen) {
                 sendReply(output, 0x01)
@@ -201,18 +220,32 @@ class LocalSocks5Server(
                 return
             }
 
-            sendReply(output, 0x00)
+            synchronized(state.outputLock) {
+                if (state.closed) return
+                sendReply(output, 0x00)
+                state.replySent = true
+                if (state.earlyData.isNotEmpty()) {
+                    var flushed = 0L
+                    for (chunk in state.earlyData) {
+                        output.write(chunk)
+                        flushed += chunk.size.toLong()
+                    }
+                    output.flush()
+                    state.earlyData.clear()
+                    state.earlyDataBytes = 0
+                    rxBytes.addAndGet(flushed)
+                }
+            }
             client.soTimeout = 0
 
             val buf = ByteArray(FrameCodec.MAX_CHUNK)
             while (running && !state.closed) {
                 val read = input.read(buf)
                 if (read <= 0) break
-                val chunk = if (read == buf.size) buf.copyOf() else buf.copyOf(read)
-                if (!sendFrame(FrameCodec.TYPE_DATA, sid, chunk)) {
+                if (!sendFrame(FrameCodec.TYPE_DATA, sid, buf, read)) {
                     break
                 }
-                txBytes.addAndGet(chunk.size.toLong())
+                txBytes.addAndGet(read.toLong())
             }
         } catch (_: Exception) {
             // Conexión local cerrada o interrumpida
@@ -238,7 +271,7 @@ class LocalSocks5Server(
         } catch (_: Exception) {
         }
         if (notifyRemote) {
-            sendFrame(FrameCodec.TYPE_CLOSE, sid, ByteArray(0))
+            sendFrame(FrameCodec.TYPE_CLOSE, sid, EMPTY_BYTES, 0)
         }
     }
 
@@ -259,5 +292,10 @@ class LocalSocks5Server(
         }
         serverSocket = null
         executor.shutdownNow()
+    }
+
+    companion object {
+        private val EMPTY_BYTES = ByteArray(0)
+        private const val MAX_EARLY_DATA_BYTES = 1_048_576
     }
 }

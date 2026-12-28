@@ -19,6 +19,7 @@ import androidx.core.app.NotificationCompat
 import com.todusvpn.client.MainActivity
 import hev.htproxy.TProxyService
 import java.io.File
+import java.util.ArrayDeque
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
@@ -55,6 +56,8 @@ class RtcVpnService : VpnService() {
     data class MetricsSnapshot(
         val txBytes: Long = 0L,
         val rxBytes: Long = 0L,
+        val txRateBps: Long = 0L,
+        val rxRateBps: Long = 0L,
         val rttMs: Long = -1L,
         val activeStreams: Int = 0,
         val connectedSinceMs: Long = 0L,
@@ -73,10 +76,17 @@ class RtcVpnService : VpnService() {
     private var reconnectFuture: ScheduledFuture<*>? = null
     private var metricsFuture: ScheduledFuture<*>? = null
     private var metricsTick = 0
+    private var prevTxBytes = 0L
+    private var prevRxBytes = 0L
+    private var prevSampleAtMs = 0L
 
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var lastPhysicalNetworkId: Long = -1L
     private var lostPhysicalNetwork = false
+    private var channelCreated = false
+    private var cachedOpenIntent: PendingIntent? = null
+    private var cachedStopIntent: PendingIntent? = null
+    private var lastNotificationText: String = ""
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -94,6 +104,9 @@ class RtcVpnService : VpnService() {
                     ?.distinct()
                     .orEmpty()
 
+                val rawPort = intent.getIntExtra(EXTRA_SOCKS_PORT, 1080)
+                val safePort = if (rawPort in 1024..65535) rawPort else 1080
+
                 val cfg = SessionConfig(
                     clientPhone = intent.getStringExtra(EXTRA_CLIENT_PHONE).orEmpty(),
                     clientSecret = intent.getStringExtra(EXTRA_CLIENT_SECRET).orEmpty(),
@@ -101,7 +114,7 @@ class RtcVpnService : VpnService() {
                     clientSuffix = intent.getStringExtra(EXTRA_CLIENT_SUFFIX).orEmpty().ifBlank { "_Android" },
                     serverSuffix = intent.getStringExtra(EXTRA_SERVER_SUFFIX).orEmpty().ifBlank { "_Server" },
                     verifyTls = intent.getBooleanExtra(EXTRA_VERIFY_TLS, false),
-                    socksPort = intent.getIntExtra(EXTRA_SOCKS_PORT, 1080),
+                    socksPort = safePort,
                     mode = intent.getStringExtra(EXTRA_MODE).orEmpty().ifBlank { MODE_VPN },
                     autoReconnect = intent.getBooleanExtra(EXTRA_AUTO_RECONNECT, true),
                     excludedApps = excluded,
@@ -111,8 +124,11 @@ class RtcVpnService : VpnService() {
                 manualDisconnect.set(false)
                 reconnectAttempt.set(0)
                 cancelReconnect()
+                ensureChannel()
 
-                val notif = buildNotification("Iniciando conexión...")
+                val initialStatus = "Iniciando conexión..."
+                lastNotificationText = initialStatus
+                val notif = buildNotification(initialStatus)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
                 } else {
@@ -169,9 +185,7 @@ class RtcVpnService : VpnService() {
                         startMetricsLoop(sessionId)
                         if (cfg.mode == MODE_VPN) {
                             thread(start = true, isDaemon = true, name = "rtcvpn-tun-start") {
-                                if (activeSessionId.get() == sessionId) {
-                                    startTunBridge(cfg.socksPort, cfg.excludedApps)
-                                }
+                                startTunBridge(sessionId, cfg.socksPort, cfg.excludedApps)
                             }
                         }
                     }
@@ -236,6 +250,9 @@ class RtcVpnService : VpnService() {
     private fun startMetricsLoop(sessionId: Long) {
         stopMetricsLoop()
         metricsTick = 0
+        prevTxBytes = 0L
+        prevRxBytes = 0L
+        prevSampleAtMs = SystemClock.elapsedRealtime()
         try {
             metricsFuture = ensureScheduler().scheduleAtFixedRate({
                 if (activeSessionId.get() != sessionId || currentState != RtcVpnEngine.State.CONNECTED) {
@@ -243,9 +260,19 @@ class RtcVpnService : VpnService() {
                 }
                 val eng = engine ?: return@scheduleAtFixedRate
                 val m = eng.getMetrics()
+                val now = SystemClock.elapsedRealtime()
+                val dtMs = (now - prevSampleAtMs).coerceAtLeast(1L)
+                val txRate = ((m.txBytes - prevTxBytes).coerceAtLeast(0L) * 1000L) / dtMs
+                val rxRate = ((m.rxBytes - prevRxBytes).coerceAtLeast(0L) * 1000L) / dtMs
+                prevTxBytes = m.txBytes
+                prevRxBytes = m.rxBytes
+                prevSampleAtMs = now
+
                 val snapshot = MetricsSnapshot(
                     txBytes = m.txBytes,
                     rxBytes = m.rxBytes,
+                    txRateBps = txRate,
+                    rxRateBps = rxRate,
                     rttMs = m.rttMs,
                     activeStreams = m.activeStreams,
                     connectedSinceMs = connectedSinceMs,
@@ -268,6 +295,9 @@ class RtcVpnService : VpnService() {
         metricsFuture?.cancel(false)
         metricsFuture = null
         connectedSinceMs = 0L
+        prevTxBytes = 0L
+        prevRxBytes = 0L
+        prevSampleAtMs = 0L
         currentMetrics = MetricsSnapshot()
         notifyMetrics(currentMetrics)
     }
@@ -332,9 +362,9 @@ class RtcVpnService : VpnService() {
         lostPhysicalNetwork = false
     }
 
-    private fun startTunBridge(socksPort: Int, excludedApps: List<String>) {
+    private fun startTunBridge(sessionId: Long, socksPort: Int, excludedApps: List<String>) {
         synchronized(tunLock) {
-            if (tunInterface != null) return
+            if (activeSessionId.get() != sessionId || tunInterface != null) return
             try {
                 val builder = Builder()
                     .setSession("ToDus VPN Cliente")
@@ -451,6 +481,7 @@ class RtcVpnService : VpnService() {
     }
 
     private fun ensureChannel() {
+        if (channelCreated) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val mgr = getSystemService(NotificationManager::class.java)
             if (mgr.getNotificationChannel(CHANNEL_ID) == null) {
@@ -463,22 +494,23 @@ class RtcVpnService : VpnService() {
                 )
             }
         }
+        channelCreated = true
     }
 
     private fun buildNotification(text: String): Notification {
         ensureChannel()
-        val openIntent = PendingIntent.getActivity(
+        val openIntent = cachedOpenIntent ?: PendingIntent.getActivity(
             this,
             0,
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val stopIntent = PendingIntent.getService(
+        ).also { cachedOpenIntent = it }
+        val stopIntent = cachedStopIntent ?: PendingIntent.getService(
             this,
             1,
             Intent(this, RtcVpnService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
+        ).also { cachedStopIntent = it }
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_upload_done)
             .setContentTitle("ToDus VPN Cliente")
@@ -491,6 +523,8 @@ class RtcVpnService : VpnService() {
     }
 
     private fun updateNotification(text: String) {
+        if (text == lastNotificationText) return
+        lastNotificationText = text
         try {
             val mgr = getSystemService(NotificationManager::class.java)
             mgr?.notify(NOTIF_ID, buildNotification(text))
@@ -531,7 +565,10 @@ class RtcVpnService : VpnService() {
         @Volatile
         var currentMetrics: MetricsSnapshot = MetricsSnapshot()
 
-        private val logBuffer = CopyOnWriteArrayList<String>()
+        const val MAX_LOG_LINES = 250
+
+        private val logLock = Any()
+        private val logBuffer = ArrayDeque<String>(MAX_LOG_LINES)
         private val listeners = CopyOnWriteArrayList<UiListener>()
 
         interface UiListener {
@@ -548,10 +585,14 @@ class RtcVpnService : VpnService() {
             listeners.remove(listener)
         }
 
-        fun getLogs(): List<String> = logBuffer.toList()
+        fun getLogs(): List<String> = synchronized(logLock) { logBuffer.toList() }
+
+        fun getLogCount(): Int = synchronized(logLock) { logBuffer.size }
 
         fun clearLogs() {
-            logBuffer.clear()
+            synchronized(logLock) {
+                logBuffer.clear()
+            }
         }
 
         fun formatBytes(bytes: Long): String {
@@ -563,11 +604,20 @@ class RtcVpnService : VpnService() {
             return String.format(Locale.US, "%.2f GB", mb / 1024.0)
         }
 
+        fun formatRate(bytesPerSec: Long): String = "${formatBytes(bytesPerSec.coerceAtLeast(0L))}/s"
+
+        private val JWT_MASK_REGEX = Regex("eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+")
+
+        fun maskSensitiveForExport(text: String): String =
+            JWT_MASK_REGEX.replace(text, "[JWT_OCULTO]")
+
         private fun appendLog(line: String) {
-            if (logBuffer.size > 250) {
-                logBuffer.removeAt(0)
+            synchronized(logLock) {
+                while (logBuffer.size >= MAX_LOG_LINES) {
+                    logBuffer.removeFirst()
+                }
+                logBuffer.addLast(line)
             }
-            logBuffer.add(line)
             for (l in listeners) {
                 l.onLogAppended(line)
             }

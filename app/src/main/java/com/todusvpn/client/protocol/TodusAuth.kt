@@ -45,11 +45,23 @@ object TodusAuth {
             conn.outputStream.use { it.write(body) }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val responseBytes = stream?.readBytes() ?: ByteArray(0)
+            val responseBytes = stream?.use { input ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(4096)
+                var total = 0
+                while (total < MAX_RESPONSE_BYTES) {
+                    val read = input.read(buf, 0, (MAX_RESPONSE_BYTES - total).coerceAtMost(buf.size))
+                    if (read <= 0) break
+                    out.write(buf, 0, read)
+                    total += read
+                }
+                out.toByteArray()
+            } ?: ByteArray(0)
             val responseText = String(responseBytes, StandardCharsets.ISO_8859_1)
 
             if (code != 200) {
-                throw IllegalStateException("Auth HTTP $code: ${responseText.take(200)}")
+                val safeErr = JWT_REGEX.replace(responseText.take(200), "[JWT_OCULTO]")
+                throw IllegalStateException("Auth HTTP $code: $safeErr")
             }
 
             val match = JWT_REGEX.find(responseText)
@@ -59,4 +71,6 @@ object TodusAuth {
             conn.disconnect()
         }
     }
+
+    private const val MAX_RESPONSE_BYTES = 262_144
 }

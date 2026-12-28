@@ -151,7 +151,8 @@ class RtcVpnEngine(
 
     private fun handleXmppMessage(body: String, fromJid: String) {
         if (stopped.get()) return
-        log("[sig] <- $fromJid: ${body.take(80)}")
+        val cmdTag = body.substringBefore(':').take(20)
+        log("[sig] <- $fromJid: $cmdTag (${body.length} chars)")
         when {
             body.startsWith("ACCEPT:") -> handleAccept(body.removePrefix("ACCEPT:"), fromJid)
             body.startsWith("ANSWER:") -> handleAnswer(body.removePrefix("ANSWER:"))
@@ -303,7 +304,8 @@ class RtcVpnEngine(
                         // Iniciar el timeout de 8s SOLO después de que localDescription existe
                         try {
                             scheduler?.schedule({ sendOfferOnce(fromTimeout = true) }, 8, TimeUnit.SECONDS)
-                        } catch (_: Exception) {
+                        } catch (e: Exception) {
+                            log("[rtc] aviso programando timeout OFFER: ${e.message}")
                         }
                     }
                     override fun onCreateFailure(error: String?) {}
@@ -403,21 +405,24 @@ class RtcVpnEngine(
             pingTimestamps.poll()
         }
         val sentAt = SystemClock.elapsedRealtime()
-        if (sendFrame(FrameCodec.TYPE_PING, 0L, ByteArray(0))) {
+        if (sendFrame(FrameCodec.TYPE_PING, 0L, EMPTY_BYTES, 0)) {
             pingTimestamps.add(sentAt)
         }
     }
 
-    private fun sendFrame(type: Byte, sid: Long, payload: ByteArray): Boolean {
+    private fun sendFrame(type: Byte, sid: Long, payload: ByteArray, length: Int = payload.size): Boolean {
         val channel = dc ?: return false
         if (channel.state() != DataChannel.State.OPEN) return false
+        val safeLen = length.coerceIn(0, payload.size)
         return synchronized(sendLock) {
             try {
-                if (type == FrameCodec.TYPE_DATA && payload.size > FrameCodec.MAX_CHUNK) {
+                if (type == FrameCodec.TYPE_DATA && safeLen > FrameCodec.MAX_CHUNK) {
                     var offset = 0
-                    while (offset < payload.size) {
-                        val end = (offset + FrameCodec.MAX_CHUNK).coerceAtMost(payload.size)
-                        val encoded = FrameCodec.encode(type, sid, payload.copyOfRange(offset, end))
+                    while (offset < safeLen) {
+                        val end = (offset + FrameCodec.MAX_CHUNK).coerceAtMost(safeLen)
+                        val chunkLen = end - offset
+                        val slice = if (offset == 0) payload else payload.copyOfRange(offset, end)
+                        val encoded = FrameCodec.encode(type, sid, slice, chunkLen)
                         if (!channel.send(DataChannel.Buffer(ByteBuffer.wrap(encoded), true))) {
                             return@synchronized false
                         }
@@ -425,7 +430,7 @@ class RtcVpnEngine(
                     }
                     true
                 } else {
-                    val encoded = FrameCodec.encode(type, sid, payload)
+                    val encoded = FrameCodec.encode(type, sid, payload, safeLen)
                     channel.send(DataChannel.Buffer(ByteBuffer.wrap(encoded), true))
                 }
             } catch (e: Exception) {
@@ -464,6 +469,7 @@ class RtcVpnEngine(
     }
 
     companion object {
+        private val EMPTY_BYTES = ByteArray(0)
         private val webrtcInitialized = AtomicBoolean(false)
     }
 }

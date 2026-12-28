@@ -9,9 +9,14 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - name: Clonar repositorio
@@ -22,6 +27,12 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+
+      - name: Verificar contrato Kotlin-Python (tests stdlib)
+        run: |
+          if [ -f tests/test_backend_protocol.py ]; then
+            python3 -B -m unittest -v tests/test_backend_protocol.py
+          fi
 
       - name: Descargar y verificar hev-socks5-tunnel.aar oficial
         run: |

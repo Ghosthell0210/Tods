@@ -35,6 +35,7 @@ class TodusXmpp(
     private var running = false
     private var socket: SSLSocket? = null
     private val sendLock = Any()
+    private val readBuf = ByteArray(65536)
     private val buffer = StringBuilder()
     private var readerThread: Thread? = null
 
@@ -100,14 +101,13 @@ class TodusXmpp(
     private fun readSome(timeoutMs: Int): String {
         val s = socket ?: return ""
         s.soTimeout = timeoutMs
-        val tmp = ByteArray(65536)
         return try {
-            val read = s.getInputStream().read(tmp)
+            val read = s.getInputStream().read(readBuf)
             if (read <= 0) {
                 if (read == -1) throw IllegalStateException("Conexión XMPP cerrada por el servidor")
                 ""
             } else {
-                String(tmp, 0, read, StandardCharsets.UTF_8)
+                String(readBuf, 0, read, StandardCharsets.UTF_8)
             }
         } catch (_: SocketTimeoutException) {
             ""
@@ -131,7 +131,8 @@ class TodusXmpp(
     }
 
     private fun readLoop() {
-        var lastPing = System.currentTimeMillis()
+        var lastPingNs = System.nanoTime()
+        val pingIntervalNs = 30_000_000_000L
         while (running) {
             try {
                 val chunk = readSome(500)
@@ -139,10 +140,10 @@ class TodusXmpp(
                     buffer.append(chunk)
                     drainStanzas()
                 }
-                val now = System.currentTimeMillis()
-                if (now - lastPing > 30_000L) {
+                val nowNs = System.nanoTime()
+                if (nowNs - lastPingNs > pingIntervalNs) {
                     sendRaw(" ")
-                    lastPing = now
+                    lastPingNs = nowNs
                 }
             } catch (e: Exception) {
                 if (running) {
@@ -157,42 +158,55 @@ class TodusXmpp(
     }
 
     private fun drainStanzas() {
-        while (true) {
-            val b = buffer.toString()
-            val match = TAG_START_REGEX.find(b)
+        if (buffer.isEmpty()) return
+        val snapshot = buffer.toString()
+        val totalLen = snapshot.length
+        var cursor = 0
+        while (cursor < totalLen) {
+            val match = TAG_START_REGEX.find(snapshot, cursor)
             if (match == null) {
-                if (buffer.length > 200_000) buffer.setLength(0)
-                return
+                if (totalLen - cursor > 200_000) {
+                    cursor = totalLen
+                }
+                break
             }
-            if (match.range.first > 0) {
-                buffer.delete(0, match.range.first)
-                continue
+            if (match.range.first > cursor) {
+                cursor = match.range.first
             }
             val tag = match.groupValues[1]
-            val headEnd = b.indexOf('>')
-            if (headEnd < 0) return
-            val head = b.substring(0, headEnd + 1)
+            val headEnd = snapshot.indexOf('>', cursor)
+            if (headEnd < 0) break
 
-            if (tag == "presence" || head.endsWith("/>")) {
-                buffer.delete(0, headEnd + 1)
+            if (tag == "presence" || (headEnd > cursor && snapshot[headEnd - 1] == '/')) {
+                cursor = headEnd + 1
                 continue
             }
             val closeTag = "</$tag>"
-            val closeIdx = b.indexOf(closeTag)
-            if (closeIdx < 0) return
+            val closeIdx = snapshot.indexOf(closeTag, headEnd + 1)
+            if (closeIdx < 0) break
 
-            val elem = b.substring(0, closeIdx + closeTag.length)
-            buffer.delete(0, closeIdx + closeTag.length)
+            val elemEnd = closeIdx + closeTag.length
             if (tag == "m") {
-                val body = extractBody(elem) ?: continue
-                val fromJid = FROM_REGEX.find(elem)?.groupValues?.get(1)
-                    ?: TO_REGEX.find(elem)?.groupValues?.get(1)
-                    ?: ""
-                try {
-                    onMessage?.invoke(body, fromJid, elem)
-                } catch (e: Exception) {
-                    log("[xmpp] error en onMessage: ${e.message}")
+                val elem = snapshot.substring(cursor, elemEnd)
+                val body = extractBody(elem)
+                if (body != null) {
+                    val fromJid = FROM_REGEX.find(elem)?.groupValues?.get(1)
+                        ?: TO_REGEX.find(elem)?.groupValues?.get(1)
+                        ?: ""
+                    try {
+                        onMessage?.invoke(body, fromJid, elem)
+                    } catch (e: Exception) {
+                        log("[xmpp] error en onMessage: ${e.message}")
+                    }
                 }
+            }
+            cursor = elemEnd
+        }
+        if (cursor > 0) {
+            if (cursor >= totalLen) {
+                buffer.setLength(0)
+            } else {
+                buffer.delete(0, cursor)
             }
         }
     }
@@ -203,12 +217,14 @@ class TodusXmpp(
         if (wasRunning) {
             try {
                 sendRaw("</stream:stream>")
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                log("[xmpp] aviso enviando cierre de stream: ${e.message}")
             }
         }
         try {
             socket?.close()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            log("[xmpp] aviso cerrando socket: ${e.message}")
         }
         socket = null
     }
