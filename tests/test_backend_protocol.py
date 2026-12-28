@@ -151,7 +151,9 @@ class TestAndroidBackendContract(unittest.TestCase):
         self.assertIn("useLegacyPackaging = true", self.gradle_kts)
         self.assertIn("isMinifyEnabled = true", self.gradle_kts)
         self.assertIn("isShrinkResources = true", self.gradle_kts)
-        self.assertIn('signingConfig = signingConfigs.getByName("debug")', self.gradle_kts)
+        self.assertIn('signingConfig = signingConfigs.getByName("release")', self.gradle_kts)
+        self.assertIn("Firma Release obligatoria", self.gradle_kts)
+        self.assertNotIn('signingConfig = signingConfigs.getByName("debug")', self.gradle_kts)
 
     def test_socks5_rejects_non_tcp_and_validates_target(self):
         self.assertIn("reqVer != 0x05 || cmd != 0x01", self.socks_kt)
