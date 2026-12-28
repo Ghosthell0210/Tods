@@ -53,12 +53,12 @@ android {
 
     buildTypes {
         release {
+            if (!hasReleaseSigning) {
+                throw GradleException("Firma Release obligatoria: faltan variables del keystore. Configura los GitHub Secrets ANDROID_* requeridos.")
+            }
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.getByName("debug")
-            if (hasReleaseSigning) {
-                signingConfig = signingConfigs.getByName("release")
-            }
+            signingConfig = signingConfigs.getByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
