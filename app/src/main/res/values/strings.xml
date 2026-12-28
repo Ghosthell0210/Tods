@@ -3,6 +3,7 @@
     <string name="app_name">ToDus VPN Cliente</string>
     <string name="tile_label">ToDus VPN</string>
     <string name="nav_vpn">VPN</string>
+    <string name="nav_apps">Apps</string>
     <string name="nav_settings">Ajustes</string>
     <string name="nav_logs">Logs</string>
 </resources>

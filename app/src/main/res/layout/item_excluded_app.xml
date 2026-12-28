@@ -2,21 +2,24 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
+    android:background="?attr/selectableItemBackground"
     android:gravity="center_vertical"
+    android:minHeight="64dp"
     android:orientation="horizontal"
-    android:paddingVertical="10dp"
-    android:paddingHorizontal="4dp">
+    android:paddingHorizontal="12dp"
+    android:paddingVertical="10dp">
 
     <ImageView
         android:id="@+id/imgAppIcon"
-        android:layout_width="36dp"
-        android:layout_height="36dp"
+        android:layout_width="40dp"
+        android:layout_height="40dp"
         android:contentDescription="@null" />
 
     <LinearLayout
         android:layout_width="0dp"
         android:layout_height="wrap_content"
         android:layout_marginStart="12dp"
+        android:layout_marginEnd="10dp"
         android:layout_weight="1"
         android:orientation="vertical">
 
@@ -34,17 +37,29 @@
             android:id="@+id/txtAppPackage"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_marginTop="1dp"
             android:ellipsize="end"
             android:fontFamily="monospace"
             android:maxLines="1"
             android:textColor="@color/text_muted"
             android:textSize="11sp" />
+
+        <TextView
+            android:id="@+id/txtAppState"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:textColor="@color/brand_teal"
+            android:textSize="11sp"
+            android:textStyle="bold" />
     </LinearLayout>
 
-    <CheckBox
-        android:id="@+id/checkAppExcluded"
+    <com.google.android.material.switchmaterial.SwitchMaterial
+        android:id="@+id/switchAppVpn"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:clickable="false"
-        android:focusable="false" />
+        android:focusable="false"
+        android:minWidth="48dp"
+        android:minHeight="48dp" />
 </LinearLayout>

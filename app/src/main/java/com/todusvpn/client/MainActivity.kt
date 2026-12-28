@@ -31,8 +31,6 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.widget.BaseAdapter
-import android.widget.CheckBox
-import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -79,9 +77,14 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
         ALL, VPN, RTC, XMPP, NET, ERR
     }
 
+    private enum class AppFilter {
+        ALL, VPN_ON, EXCLUDED
+    }
+
     // Navigation & Tabs
     private lateinit var bottomNav: BottomNavigationView
     private lateinit var tabVpn: LinearLayout
+    private lateinit var tabApps: LinearLayout
     private lateinit var tabSettings: ScrollView
     private lateinit var tabLogs: LinearLayout
 
@@ -103,9 +106,23 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
     private lateinit var txtRtt: TextView
     private lateinit var txtStreams: TextView
 
-    // Tab 2: Ajustes
+    // Tab 2: Apps
+    private lateinit var txtAppsSummary: TextView
+    private lateinit var inputAppsSearch: TextInputEditText
+    private lateinit var chipGroupAppsFilter: ChipGroup
+    private lateinit var btnAppsAllowAll: MaterialButton
+    private lateinit var btnAppsExcludeAll: MaterialButton
+    private lateinit var progressAppsLoading: ProgressBar
+    private lateinit var txtAppsEmpty: TextView
+    private lateinit var listApps: ListView
+
+    // Tab 3: Ajustes
     private lateinit var btnAddProfile: MaterialButton
     private lateinit var containerProfiles: LinearLayout
+    private lateinit var headerAccountCard: LinearLayout
+    private lateinit var txtAccountSummary: TextView
+    private lateinit var imgAccountChevron: ImageView
+    private lateinit var contentAccountFields: LinearLayout
     private lateinit var inputClientPhone: TextInputEditText
     private lateinit var inputClientSecret: TextInputEditText
     private lateinit var inputSocksPort: TextInputEditText
@@ -128,6 +145,14 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
     private var profiles: MutableList<ServerProfile> = mutableListOf()
     private var activeProfileId: String = ""
     private var excludedPackages: MutableSet<String> = mutableSetOf()
+    private var allApps: List<AppEntry> = emptyList()
+    private var filteredApps: List<AppEntry> = emptyList()
+    private var appsLoaded = false
+    private var appsLoading = false
+    private var currentAppFilter: AppFilter = AppFilter.ALL
+    private var currentAppQuery: String = ""
+    private var appsAdapter: BaseAdapter? = null
+    private var isAccountExpanded = false
     private var selectedMode: String = RtcVpnService.MODE_VPN
     private var themeMode: Int = THEME_SYSTEM
     private var currentFilter: LogFilter = LogFilter.ALL
@@ -172,19 +197,27 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
 
         bindViews()
         loadSavedFields()
+        setupAppsList()
         setupListeners()
         requestNotificationPermissionIfNeeded()
+
+        isAccountExpanded = savedInstanceState?.getBoolean(KEY_ACCOUNT_EXPANDED, false) ?: false
+        setAccountExpanded(isAccountExpanded, animate = false)
 
         val initialTab = savedInstanceState?.getInt(KEY_ACTIVE_TAB)
             ?: prefs.getInt(KEY_ACTIVE_TAB, R.id.nav_vpn)
         showTab(initialTab)
         bottomNav.selectedItemId = initialTab
+        if (initialTab == R.id.nav_apps) {
+            ensureAppsLoaded()
+        }
         RtcVpnService.logEvent("[ui] app abierta (sdk=${Build.VERSION.SDK_INT}, modo=$selectedMode, tema=$themeMode)")
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putInt(KEY_ACTIVE_TAB, bottomNav.selectedItemId)
+        outState.putBoolean(KEY_ACCOUNT_EXPANDED, isAccountExpanded)
     }
 
     override fun onResume() {
@@ -221,6 +254,7 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
     private fun bindViews() {
         bottomNav = findViewById(R.id.bottomNav)
         tabVpn = findViewById(R.id.tabVpn)
+        tabApps = findViewById(R.id.tabApps)
         tabSettings = findViewById(R.id.tabSettings)
         tabLogs = findViewById(R.id.tabLogs)
 
@@ -241,8 +275,21 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
         txtRtt = findViewById(R.id.txtRtt)
         txtStreams = findViewById(R.id.txtStreams)
 
+        txtAppsSummary = findViewById(R.id.txtAppsSummary)
+        inputAppsSearch = findViewById(R.id.inputAppsSearch)
+        chipGroupAppsFilter = findViewById(R.id.chipGroupAppsFilter)
+        btnAppsAllowAll = findViewById(R.id.btnAppsAllowAll)
+        btnAppsExcludeAll = findViewById(R.id.btnAppsExcludeAll)
+        progressAppsLoading = findViewById(R.id.progressAppsLoading)
+        txtAppsEmpty = findViewById(R.id.txtAppsEmpty)
+        listApps = findViewById(R.id.listApps)
+
         btnAddProfile = findViewById(R.id.btnAddProfile)
         containerProfiles = findViewById(R.id.containerProfiles)
+        headerAccountCard = findViewById(R.id.headerAccountCard)
+        txtAccountSummary = findViewById(R.id.txtAccountSummary)
+        imgAccountChevron = findViewById(R.id.imgAccountChevron)
+        contentAccountFields = findViewById(R.id.contentAccountFields)
         inputClientPhone = findViewById(R.id.inputClientPhone)
         inputClientSecret = findViewById(R.id.inputClientSecret)
         inputSocksPort = findViewById(R.id.inputSocksPort)
@@ -267,6 +314,8 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
             prefs.edit().putInt(KEY_ACTIVE_TAB, item.itemId).apply()
             when (item.itemId) {
                 R.id.nav_vpn -> updateModeNote()
+                R.id.nav_apps -> ensureAppsLoaded()
+                R.id.nav_settings -> updateAccountSummary()
                 R.id.nav_logs -> renderLogs(scrollToBottom = true)
             }
             true
@@ -311,12 +360,54 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
             }
         }
 
+        headerAccountCard.setOnClickListener {
+            setAccountExpanded(!isAccountExpanded, animate = true)
+            updateAccountSummary()
+        }
+
+        val summaryWatcher = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                if (!isUpdatingControls) updateAccountSummary()
+            }
+        }
+        inputClientPhone.addTextChangedListener(summaryWatcher)
+        inputSocksPort.addTextChangedListener(summaryWatcher)
+
+        inputAppsSearch.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                currentAppQuery = s?.toString().orEmpty()
+                if (appsLoaded) applyAppsFilter(resort = true)
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+
+        chipGroupAppsFilter.setOnCheckedStateChangeListener { _, checkedIds ->
+            val id = checkedIds.firstOrNull() ?: R.id.chipAppsAll
+            currentAppFilter = when (id) {
+                R.id.chipAppsAllowed -> AppFilter.VPN_ON
+                R.id.chipAppsExcluded -> AppFilter.EXCLUDED
+                else -> AppFilter.ALL
+            }
+            if (appsLoaded) applyAppsFilter(resort = true)
+        }
+
+        btnAppsAllowAll.setOnClickListener {
+            applyBulkAppSelection(allow = true)
+        }
+
+        btnAppsExcludeAll.setOnClickListener {
+            applyBulkAppSelection(allow = false)
+        }
+
         btnAddProfile.setOnClickListener {
             showProfileEditDialog(existing = null)
         }
 
         btnExcludedApps.setOnClickListener {
-            showExcludedAppsDialog()
+            bottomNav.selectedItemId = R.id.nav_apps
         }
 
         btnBatteryOpt.setOnClickListener {
@@ -405,6 +496,7 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
 
     private fun showTab(tabId: Int) {
         tabVpn.visibility = if (tabId == R.id.nav_vpn) View.VISIBLE else View.GONE
+        tabApps.visibility = if (tabId == R.id.nav_apps) View.VISIBLE else View.GONE
         tabSettings.visibility = if (tabId == R.id.nav_settings) View.VISIBLE else View.GONE
         tabLogs.visibility = if (tabId == R.id.nav_logs) View.VISIBLE else View.GONE
     }
@@ -442,6 +534,7 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
             loadProfiles()
             renderProfiles()
             updateExcludedButtonLabel()
+            updateAccountSummary()
             updateModeNote()
             refreshBatteryButton()
         } finally {
@@ -666,12 +759,14 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
 
         if (!PHONE_REGEX.matches(clientPhone)) {
             bottomNav.selectedItemId = R.id.nav_settings
+            setAccountExpanded(true, animate = true)
             inputClientPhone.requestFocus()
             Toast.makeText(this, "Tu número debe tener 10 dígitos empezando con 53", Toast.LENGTH_SHORT).show()
             return
         }
         if (clientSecret.isBlank()) {
             bottomNav.selectedItemId = R.id.nav_settings
+            setAccountExpanded(true, animate = true)
             inputClientSecret.requestFocus()
             Toast.makeText(this, "Introduce tu secreto de autenticación", Toast.LENGTH_SHORT).show()
             return
@@ -683,6 +778,7 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
         }
         if (port !in 1024..65535) {
             bottomNav.selectedItemId = R.id.nav_settings
+            setAccountExpanded(true, animate = true)
             inputSocksPort.requestFocus()
             Toast.makeText(this, "Puerto SOCKS5 inválido (1024-65535)", Toast.LENGTH_SHORT).show()
             return
@@ -895,118 +991,206 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
         btnConnectCircle.performHapticFeedback(code)
     }
 
-    private fun showExcludedAppsDialog() {
-        val view = LayoutInflater.from(this).inflate(R.layout.dialog_excluded_apps, null)
-        val inputSearch = view.findViewById<EditText>(R.id.inputSearchApps)
-        val txtCount = view.findViewById<TextView>(R.id.txtExcludedCount)
-        val progress = view.findViewById<ProgressBar>(R.id.progressLoadingApps)
-        val listView = view.findViewById<ListView>(R.id.listExcludedApps)
+    private class AppRowViewHolder(view: View) {
+        val icon: ImageView = view.findViewById(R.id.imgAppIcon)
+        val name: TextView = view.findViewById(R.id.txtAppName)
+        val pkg: TextView = view.findViewById(R.id.txtAppPackage)
+        val state: TextView = view.findViewById(R.id.txtAppState)
+        val toggle: SwitchMaterial = view.findViewById(R.id.switchAppVpn)
+    }
 
-        val tempSelected = excludedPackages.toMutableSet()
-        var allApps: List<AppEntry> = emptyList()
-        var filteredApps: List<AppEntry> = emptyList()
-
-        fun refreshCount() {
-            txtCount.text = "${tempSelected.size} seleccionada(s) · no pasarán por tun0"
-        }
-
-        class AppViewHolder(view: View) {
-            val icon: ImageView = view.findViewById(R.id.imgAppIcon)
-            val name: TextView = view.findViewById(R.id.txtAppName)
-            val pkg: TextView = view.findViewById(R.id.txtAppPackage)
-            val check: CheckBox = view.findViewById(R.id.checkAppExcluded)
-        }
-
+    private fun setupAppsList() {
         val adapter = object : BaseAdapter() {
             override fun getCount(): Int = filteredApps.size
             override fun getItem(position: Int): AppEntry = filteredApps[position]
             override fun getItemId(position: Int): Long = position.toLong()
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                 val row: View
-                val holder: AppViewHolder
+                val holder: AppRowViewHolder
                 if (convertView == null) {
                     row = LayoutInflater.from(parent.context)
                         .inflate(R.layout.item_excluded_app, parent, false)
-                    holder = AppViewHolder(row)
+                    holder = AppRowViewHolder(row)
                     row.tag = holder
                 } else {
                     row = convertView
-                    holder = row.tag as AppViewHolder
+                    holder = row.tag as AppRowViewHolder
                 }
                 val entry = filteredApps[position]
+                val isExcluded = excludedPackages.contains(entry.packageName)
                 holder.icon.setImageDrawable(entry.icon)
                 holder.name.text = entry.label
                 holder.pkg.text = entry.packageName
-                holder.check.isChecked = tempSelected.contains(entry.packageName)
+                holder.state.text = if (isExcluded) "Directo (sin VPN)" else "Usa VPN"
+                holder.state.setTextColor(
+                    ContextCompat.getColor(
+                        this@MainActivity,
+                        if (isExcluded) R.color.text_muted else R.color.brand_teal,
+                    )
+                )
+                holder.toggle.isChecked = !isExcluded
                 return row
             }
         }
-        listView.adapter = adapter
-
-        fun applyFilter(query: String) {
-            val q = query.trim().lowercase(Locale.ROOT)
-            filteredApps = if (q.isEmpty()) {
-                allApps
+        appsAdapter = adapter
+        listApps.adapter = adapter
+        listApps.setOnItemClickListener { _, view, position, _ ->
+            val entry = filteredApps.getOrNull(position) ?: return@setOnItemClickListener
+            val wasExcluded = excludedPackages.contains(entry.packageName)
+            if (wasExcluded) {
+                excludedPackages.remove(entry.packageName)
             } else {
-                allApps.filter {
-                    it.label.lowercase(Locale.ROOT).contains(q) ||
-                        it.packageName.lowercase(Locale.ROOT).contains(q)
-                }
+                excludedPackages.add(entry.packageName)
             }
-            adapter.notifyDataSetChanged()
+            performTapHaptic(view)
+            persistExcludedApps()
+            val resortNeeded = currentAppFilter != AppFilter.ALL
+            applyAppsFilter(resort = resortNeeded)
+            if (isVpnActive(RtcVpnService.currentState)) {
+                Toast.makeText(this, "Guardado. Reconecta para aplicar al túnel.", Toast.LENGTH_SHORT).show()
+            }
         }
+    }
 
-        listView.setOnItemClickListener { _, _, position, _ ->
-            val pkg = filteredApps[position].packageName
-            if (!tempSelected.add(pkg)) {
-                tempSelected.remove(pkg)
-            }
-            refreshCount()
-            adapter.notifyDataSetChanged()
+    private fun ensureAppsLoaded() {
+        if (appsLoaded) {
+            applyAppsFilter(resort = true)
+            return
         }
-
-        inputSearch.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                applyFilter(s?.toString().orEmpty())
-            }
-            override fun afterTextChanged(s: Editable?) {}
-        })
-
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("Apps excluidas del túnel")
-            .setView(view)
-            .setNeutralButton("Limpiar") { _, _ ->
-                excludedPackages.clear()
-                prefs.edit().putStringSet("excluded_apps", emptySet()).apply()
-                updateExcludedButtonLabel()
-                RtcVpnService.logEvent("[ui] apps excluidas limpiadas")
-                Toast.makeText(this, "Se limpiaron las apps excluidas", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("Cancelar", null)
-            .setPositiveButton("Guardar") { _, _ ->
-                excludedPackages = tempSelected
-                prefs.edit().putStringSet("excluded_apps", excludedPackages.toSet()).apply()
-                updateExcludedButtonLabel()
-                RtcVpnService.logEvent("[ui] apps excluidas guardadas (${excludedPackages.size})")
-                if (RtcVpnService.currentState == RtcVpnEngine.State.CONNECTED) {
-                    Toast.makeText(this, "Guardado. Reconecta para aplicar al túnel.", Toast.LENGTH_SHORT).show()
-                }
-            }
-            .create()
-        dialog.show()
+        if (appsLoading) return
+        appsLoading = true
+        progressAppsLoading.visibility = View.VISIBLE
+        txtAppsEmpty.visibility = View.GONE
+        listApps.visibility = View.GONE
+        txtAppsSummary.text = "Cargando apps…"
 
         thread(start = true, isDaemon = true, name = "load-launchable-apps") {
             val loaded = loadLaunchableApps()
             runOnUiThread {
-                if (isFinishing || isDestroyed || !dialog.isShowing) return@runOnUiThread
+                appsLoading = false
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 allApps = loaded
-                progress.visibility = View.GONE
-                listView.visibility = View.VISIBLE
-                refreshCount()
-                applyFilter(inputSearch.text?.toString().orEmpty())
+                appsLoaded = true
+                progressAppsLoading.visibility = View.GONE
+                applyAppsFilter(resort = true)
+                RtcVpnService.logEvent("[ui] lista de apps cargada (total=${loaded.size}, excluidas=${excludedPackages.size})")
             }
         }
+    }
+
+    private fun applyAppsFilter(resort: Boolean) {
+        if (!appsLoaded) return
+        val excludedCount = allApps.count { excludedPackages.contains(it.packageName) }
+        val allowedCount = allApps.size - excludedCount
+        txtAppsSummary.text = "$allowedCount con VPN · $excludedCount excluidas"
+
+        if (resort) {
+            val q = currentAppQuery.trim().lowercase(Locale.ROOT)
+            val pinExcluded = excludedCount <= allowedCount
+            filteredApps = allApps
+                .filter { entry ->
+                    val matchesQuery = q.isEmpty() ||
+                        entry.label.lowercase(Locale.ROOT).contains(q) ||
+                        entry.packageName.lowercase(Locale.ROOT).contains(q)
+                    if (!matchesQuery) return@filter false
+                    val isExcluded = excludedPackages.contains(entry.packageName)
+                    when (currentAppFilter) {
+                        AppFilter.ALL -> true
+                        AppFilter.VPN_ON -> !isExcluded
+                        AppFilter.EXCLUDED -> isExcluded
+                    }
+                }
+                .sortedWith(
+                    compareBy<AppEntry>(
+                        { entry ->
+                            val isExcluded = excludedPackages.contains(entry.packageName)
+                            val pinned = if (pinExcluded) isExcluded else !isExcluded
+                            if (pinned) 0 else 1
+                        },
+                        { it.label.lowercase(Locale.ROOT) },
+                    )
+                )
+        }
+
+        val hasItems = filteredApps.isNotEmpty()
+        listApps.visibility = if (hasItems) View.VISIBLE else View.GONE
+        txtAppsEmpty.visibility = if (hasItems) View.GONE else View.VISIBLE
+        if (!hasItems) {
+            txtAppsEmpty.text = if (currentAppQuery.isNotBlank()) {
+                "No se encontraron apps para \"$currentAppQuery\"."
+            } else {
+                when (currentAppFilter) {
+                    AppFilter.VPN_ON -> "No hay apps usando la VPN ahora mismo."
+                    AppFilter.EXCLUDED -> "No hay apps excluidas. Todas usan la VPN."
+                    AppFilter.ALL -> "No se encontraron apps instaladas."
+                }
+            }
+        }
+        appsAdapter?.notifyDataSetChanged()
+    }
+
+    private fun applyBulkAppSelection(allow: Boolean) {
+        if (!appsLoaded) {
+            Toast.makeText(this, "Espera a que cargue la lista de apps", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val q = currentAppQuery.trim().lowercase(Locale.ROOT)
+        val scope = if (q.isEmpty()) {
+            allApps
+        } else {
+            allApps.filter {
+                it.label.lowercase(Locale.ROOT).contains(q) ||
+                    it.packageName.lowercase(Locale.ROOT).contains(q)
+            }
+        }
+        if (scope.isEmpty()) {
+            Toast.makeText(this, "No hay apps para actualizar", Toast.LENGTH_SHORT).show()
+            return
+        }
+        var changed = 0
+        for (entry in scope) {
+            if (allow) {
+                if (excludedPackages.remove(entry.packageName)) changed++
+            } else {
+                if (excludedPackages.add(entry.packageName)) changed++
+            }
+        }
+        persistExcludedApps()
+        applyAppsFilter(resort = true)
+        val actionLabel = if (allow) "permitidas" else "excluidas"
+        val scopeLabel = if (q.isEmpty()) "total=${scope.size}" else "busqueda=${scope.size}"
+        RtcVpnService.logEvent("[ui] apps $actionLabel en bloque (cambios=$changed, $scopeLabel)")
+        val reconnectHint = if (isVpnActive(RtcVpnService.currentState)) " Reconecta para aplicar." else ""
+        val message = if (changed == 0) {
+            "Sin cambios en las apps seleccionadas."
+        } else {
+            "$changed app(s) $actionLabel.$reconnectHint"
+        }
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun persistExcludedApps() {
+        prefs.edit().putStringSet("excluded_apps", excludedPackages.toSet()).apply()
+        updateExcludedButtonLabel()
+    }
+
+    private fun setAccountExpanded(expanded: Boolean, animate: Boolean) {
+        isAccountExpanded = expanded
+        contentAccountFields.visibility = if (expanded) View.VISIBLE else View.GONE
+        txtAccountSummary.visibility = if (expanded) View.GONE else View.VISIBLE
+        val targetRotation = if (expanded) 180f else 0f
+        if (animate) {
+            imgAccountChevron.animate().rotation(targetRotation).setDuration(180L).start()
+        } else {
+            imgAccountChevron.rotation = targetRotation
+        }
+    }
+
+    private fun updateAccountSummary() {
+        val phone = inputClientPhone.text?.toString().orEmpty().trim()
+        val port = inputSocksPort.text?.toString()?.toIntOrNull() ?: 1080
+        val masked = if (phone.isBlank()) "Sin configurar" else RtcVpnService.maskPhone(phone)
+        txtAccountSummary.text = "$masked · SOCKS5 $port"
     }
 
     private fun loadLaunchableApps(): List<AppEntry> {
@@ -1052,7 +1236,7 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
     }
 
     private fun updateExcludedButtonLabel() {
-        btnExcludedApps.text = "Apps excluidas (${excludedPackages.size})"
+        btnExcludedApps.text = "Administrar apps (${excludedPackages.size} excluidas)"
     }
 
     private fun updateModeNote() {
@@ -1212,6 +1396,7 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
         private const val THEME_LIGHT = 1
         private const val THEME_DARK = 2
         private const val KEY_ACTIVE_TAB = "active_tab_id"
+        private const val KEY_ACCOUNT_EXPANDED = "account_card_expanded"
         private const val KEY_PROFILES_JSON = "server_profiles_json"
         private const val KEY_ACTIVE_PROFILE_ID = "active_profile_id"
         private val PHONE_REGEX = Regex("^53\\d{8}$")
