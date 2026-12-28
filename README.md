@@ -10,7 +10,9 @@ El proyecto Android nativo ya está en la raíz de este repositorio (`settings.g
 2. Abre la pestaña **Actions** en GitHub; el workflow **Build Android APK** descargará `hev-socks5-tunnel.aar`, compilará con JDK 17 + Gradle 8.7 + R8 y publicará dos APKs optimizados (firmados con la llave debug automática, sin necesitar keystore):
    - `app-arm64-v8a-release.apk` (celulares modernos de 64 bits)
    - `app-armeabi-v7a-release.apk` (celulares de 32 bits)
-3. (Opcional) Para publicarlos también en **Releases**, crea y sube el tag `v1.0.0`:
+3. (Opcional) **Firma Release con GitHub Secrets**: si agregas estos 4 Secrets en *Settings → Secrets and variables → Actions*, el workflow firma los APKs con tu llave en lugar de la llave `debug` automática y elimina el keystore temporal al finalizar:
+   - `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`.
+4. (Opcional) Para publicarlos también en **Releases**, crea y sube el tag `v1.0.0`:
    ```bash
    git tag -a v1.0.0 -m "Release v1.0.0"
    git push origin v1.0.0

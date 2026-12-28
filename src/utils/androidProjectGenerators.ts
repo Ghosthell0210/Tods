@@ -52,21 +52,30 @@ kotlin.code.style=official
 export function generateAppBuildGradle(config: AndroidConfig): string {
   const signingBlock = config.enableReleaseSigning
     ? `
+    val keystorePath = System.getenv("KEYSTORE_PATH").orEmpty().trim()
+    val keystorePassword = System.getenv("KEYSTORE_PASSWORD").orEmpty()
+    val releaseKeyAlias = System.getenv("KEY_ALIAS").orEmpty()
+    val releaseKeyPassword = System.getenv("KEY_PASSWORD").orEmpty()
+    val hasReleaseSigning = keystorePath.isNotEmpty() &&
+        file(keystorePath).isFile &&
+        keystorePassword.isNotEmpty() &&
+        releaseKeyAlias.isNotEmpty() &&
+        releaseKeyPassword.isNotEmpty()
+
     signingConfigs {
-        create("release") {
-            val keystorePath = System.getenv("KEYSTORE_PATH")
-            if (!keystorePath.isNullOrBlank()) {
+        if (hasReleaseSigning) {
+            create("release") {
                 storeFile = file(keystorePath)
-                storePassword = System.getenv("KEYSTORE_PASSWORD") ?: ""
-                keyAlias = System.getenv("KEY_ALIAS") ?: ""
-                keyPassword = System.getenv("KEY_PASSWORD") ?: ""
+                storePassword = keystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
             }
         }
     }`
     : '';
 
   const releaseSigningRef = config.enableReleaseSigning
-    ? `\n            if (!System.getenv("KEYSTORE_PATH").isNullOrBlank()) {
+    ? `\n            if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
             }`
     : '';
@@ -943,26 +952,52 @@ export function generateGithubWorkflowYml(config: AndroidConfig): string {
   const branch = config.githubBranch.trim() || 'main';
   const signSteps = config.enableReleaseSigning
     ? `
-      - name: Decodificar keystore opcional (si existe en Secrets)
+      - name: Configurar firma Release (opcional con GitHub Secrets)
         env:
           KEYSTORE_BASE64: \${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: \${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: \${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: \${{ secrets.KEY_PASSWORD }}
         run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 --decode > "\${{ runner.temp }}/release.jks"
-            echo "KEYSTORE_PATH=\${{ runner.temp }}/release.jks" >> "$GITHUB_ENV"
+          missing=""
+          [ -z "$KEYSTORE_BASE64" ] && missing="$missing KEYSTORE_BASE64"
+          [ -z "$KEYSTORE_PASSWORD" ] && missing="$missing KEYSTORE_PASSWORD"
+          [ -z "$KEY_ALIAS" ] && missing="$missing KEY_ALIAS"
+          [ -z "$KEY_PASSWORD" ] && missing="$missing KEY_PASSWORD"
+          if [ -z "$missing" ]; then
+            KS_FILE="\${{ runner.temp }}/release.jks"
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KS_FILE" || {
+              echo "::error::KEYSTORE_BASE64 no es un Base64 válido."
+              exit 1
+            }
+            if [ ! -s "$KS_FILE" ]; then
+              echo "::error::El archivo keystore decodificado está vacío."
+              exit 1
+            fi
+            if ! keytool -list -keystore "$KS_FILE" -storepass:env KEYSTORE_PASSWORD -alias "$KEY_ALIAS" >/dev/null 2>&1; then
+              echo "::error::No se pudo abrir el keystore con KEYSTORE_PASSWORD o no existe KEY_ALIAS."
+              exit 1
+            fi
+            echo "KEYSTORE_PATH=$KS_FILE" >> "$GITHUB_ENV"
+          elif [ -n "$KEYSTORE_BASE64$KEYSTORE_PASSWORD$KEY_ALIAS$KEY_PASSWORD" ]; then
+            echo "::warning::Firma Release incompleta; faltan Secrets:$missing. Se omite assembleRelease."
           fi
 
-      - name: Compilar Release APK (solo si hay keystore en Secrets)
+      - name: Compilar Release APK (solo si hay keystore válido en Secrets)
         env:
           KEYSTORE_PASSWORD: \${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: \${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: \${{ secrets.KEY_PASSWORD }}
         run: |
           if [ -n "\${KEYSTORE_PATH:-}" ]; then
-            gradle assembleRelease --no-daemon
+            gradle assembleRelease --no-daemon --stacktrace
           else
-            echo "Sin KEYSTORE_BASE64 en Secrets; se omite assembleRelease."
+            echo "Sin Secrets completos de firma; se omite assembleRelease."
           fi
+
+      - name: Limpiar keystore temporal
+        if: always()
+        run: rm -f "\${{ runner.temp }}/release.jks"
 `
     : '';
 
@@ -977,16 +1012,21 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-apk-\${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - name: Clonar repositorio
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Configurar JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
@@ -1012,15 +1052,16 @@ jobs:
           fi
 
       - name: Configurar Gradle 8.7
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: "8.7"
+          cache-provider: basic
 
       - name: Compilar Debug APK
         run: gradle assembleDebug --no-daemon --stacktrace${signSteps}
 
       - name: Subir artefacto APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${config.githubRepo.trim() || 'todus-vpn-android'}-apk
           path: |
@@ -1030,7 +1071,7 @@ jobs:
 
       - name: Publicar en GitHub Releases (solo al subir un tag v*)
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             app/build/outputs/apk/debug/*.apk

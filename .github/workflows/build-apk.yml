@@ -60,13 +60,60 @@ jobs:
           gradle-version: "8.7"
           cache-provider: basic
 
-      - name: Compilar APKs optimizados por ABI (R8 + firma debug automática)
+      - name: Configurar firma Release (opcional con GitHub Secrets)
+        id: signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          missing=""
+          [ -z "$KEYSTORE_BASE64" ] && missing="$missing KEYSTORE_BASE64"
+          [ -z "$KEYSTORE_PASSWORD" ] && missing="$missing KEYSTORE_PASSWORD"
+          [ -z "$KEY_ALIAS" ] && missing="$missing KEY_ALIAS"
+          [ -z "$KEY_PASSWORD" ] && missing="$missing KEY_PASSWORD"
+
+          if [ -z "$missing" ]; then
+            KS_FILE="$RUNNER_TEMP/release.jks"
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KS_FILE" || {
+              echo "::error::KEYSTORE_BASE64 no es un Base64 válido."
+              exit 1
+            }
+            if [ ! -s "$KS_FILE" ]; then
+              echo "::error::El archivo keystore decodificado está vacío."
+              exit 1
+            fi
+            if ! keytool -list -keystore "$KS_FILE" -storepass:env KEYSTORE_PASSWORD -alias "$KEY_ALIAS" >/dev/null 2>&1; then
+              echo "::error::No se pudo abrir el keystore con KEYSTORE_PASSWORD o no existe KEY_ALIAS."
+              exit 1
+            fi
+            echo "KEYSTORE_PATH=$KS_FILE" >> "$GITHUB_ENV"
+            echo "mode=release" >> "$GITHUB_OUTPUT"
+            echo "Firma Release configurada correctamente."
+          elif [ -n "$KEYSTORE_BASE64$KEYSTORE_PASSWORD$KEY_ALIAS$KEY_PASSWORD" ]; then
+            echo "::warning::Firma Release incompleta; faltan Secrets:$missing. Se usará firma debug."
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
+          else
+            echo "Sin Secrets de firma configurados; se usará firma debug automática."
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Compilar APKs optimizados por ABI (R8)
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           gradle assembleRelease --no-daemon --stacktrace
-          echo "### Tamaño de los APKs generados" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Tamaño de los APKs generados (firma: ${{ steps.signing.outputs.mode }})" >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           ls -lh app/build/outputs/apk/release/*.apk | tee -a "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Limpiar keystore temporal
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
 
       - name: Subir artefactos APK
         uses: actions/upload-artifact@v7
