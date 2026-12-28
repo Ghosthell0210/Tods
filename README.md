@@ -7,8 +7,10 @@ Cliente VPN nativo Android (Kotlin + XML Views + `VpnService` + WebRTC DataChann
 El proyecto Android nativo ya está en la raíz de este repositorio (`settings.gradle.kts`, `build.gradle.kts`, `gradle.properties`, `app/` y `.github/workflows/build-apk.yml`).
 
 1. Sincroniza o sube este repositorio a GitHub (rama `main` o `master`).
-2. Abre la pestaña **Actions** en GitHub; el workflow **Build Android APK** descargará `hev-socks5-tunnel.aar`, compilará con JDK 17 + Gradle 8.7 y publicará `app-debug.apk`.
-3. (Opcional) Para publicarlo también en **Releases**, crea y sube el tag `v1.0.0`:
+2. Abre la pestaña **Actions** en GitHub; el workflow **Build Android APK** descargará `hev-socks5-tunnel.aar`, compilará con JDK 17 + Gradle 8.7 + R8 y publicará dos APKs optimizados (firmados con la llave debug automática, sin necesitar keystore):
+   - `app-arm64-v8a-release.apk` (celulares modernos de 64 bits)
+   - `app-armeabi-v7a-release.apk` (celulares de 32 bits)
+3. (Opcional) Para publicarlos también en **Releases**, crea y sube el tag `v1.0.0`:
    ```bash
    git tag -a v1.0.0 -m "Release v1.0.0"
    git push origin v1.0.0
@@ -18,10 +20,11 @@ El proyecto Android nativo ya está en la raíz de este repositorio (`settings.g
 
 ## Uso en el teléfono
 
-- Instala `app-debug.apk`.
+- Instala el APK correspondiente a la arquitectura de tu teléfono (`arm64-v8a` en la mayoría de Android 10+). Si Android impide actualizar sobre una compilación previa por distinta llave `debug`, desinstala la anterior e instala la nueva.
 - Introduce **tu número** (`53XXXXXXXX`), tu **secreto** y el **número del servidor** de tu socio (`53XXXXXXXX`).
 - Elige modo **VPN** (sistema completo mediante `tun0` + `hev-socks5-tunnel`) o **SOCKS5** (proxy local `127.0.0.1:1080`).
-- Pulsa **Conectar** y verifica en el panel inferior las líneas `[xmpp] conectado`, `[dc] state=OPEN` y `[vpn] interfaz tun0 activa`.
+- Opcionalmente activa **Reconexión automática**, elige **Apps excluidas** (*split tunneling*) y cambia entre modo **Sistema / Claro / Oscuro**.
+- Pulsa **Conectar** y consulta en vivo tiempo de sesión, subida, bajada, latencia RTT y conexiones TCP activas (los logs se despliegan en el panel inferior).
 
 ## Nota importante sobre UDP y DNS
 

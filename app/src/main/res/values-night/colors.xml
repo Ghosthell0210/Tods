@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="brand_teal">#14B8A6</color>
+    <color name="brand_teal_soft">#134E4A</color>
+    <color name="surface_bg">#0B1120</color>
+    <color name="surface_card">#111827</color>
+    <color name="surface_subtle">#1E293B</color>
+    <color name="border_subtle">#263348</color>
+    <color name="text_primary">#F8FAFC</color>
+    <color name="text_secondary">#CBD5E1</color>
+    <color name="text_muted">#94A3B8</color>
+    <color name="state_connected">#14B8A6</color>
+    <color name="state_connecting">#F59E0B</color>
+    <color name="state_error">#F87171</color>
+    <color name="state_disconnected">#94A3B8</color>
+    <color name="log_bg">#020617</color>
+    <color name="log_text">#E2E8F0</color>
+    <color name="log_muted">#64748B</color>
+</resources>

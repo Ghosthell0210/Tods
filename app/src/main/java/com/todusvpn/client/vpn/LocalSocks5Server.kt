@@ -39,6 +39,12 @@ class LocalSocks5Server(
     private val executor = Executors.newCachedThreadPool()
     private val nextSid = AtomicLong(1L)
     private val streams = ConcurrentHashMap<Long, StreamState>()
+    private val txBytes = AtomicLong(0L)
+    private val rxBytes = AtomicLong(0L)
+
+    fun getTxBytes(): Long = txBytes.get()
+    fun getRxBytes(): Long = rxBytes.get()
+    fun getActiveStreamCount(): Int = streams.size
 
     fun start() {
         val ss = ServerSocket()
@@ -86,6 +92,7 @@ class LocalSocks5Server(
                 try {
                     st.output.write(frame.payload)
                     st.output.flush()
+                    rxBytes.addAndGet(frame.payload.size.toLong())
                 } catch (_: Exception) {
                     closeStream(frame.sid, notifyRemote = true)
                 }
@@ -205,6 +212,7 @@ class LocalSocks5Server(
                 if (!sendFrame(FrameCodec.TYPE_DATA, sid, chunk)) {
                     break
                 }
+                txBytes.addAndGet(chunk.size.toLong())
             }
         } catch (_: Exception) {
             // Conexión local cerrada o interrumpida

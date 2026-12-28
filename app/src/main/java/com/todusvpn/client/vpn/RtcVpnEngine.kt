@@ -14,12 +14,15 @@ import org.webrtc.PeerConnectionFactory
 import org.webrtc.RtpReceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
+import android.os.SystemClock
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
 /**
@@ -46,9 +49,17 @@ class RtcVpnEngine(
         val socksPort: Int,
     )
 
+    data class Metrics(
+        val txBytes: Long = 0L,
+        val rxBytes: Long = 0L,
+        val rttMs: Long = -1L,
+        val activeStreams: Int = 0,
+    )
+
     enum class State {
         DISCONNECTED,
         CONNECTING,
+        RECONNECTING,
         CONNECTED,
         ERROR,
     }
@@ -65,12 +76,26 @@ class RtcVpnEngine(
     private val answerApplied = AtomicBoolean(false)
     private val relayCandidates = AtomicInteger(0)
     private val stopped = AtomicBoolean(false)
+    private val pingTimestamps = ConcurrentLinkedQueue<Long>()
+    private val lastRttMs = AtomicLong(-1L)
+
+    fun getMetrics(): Metrics {
+        val srv = socksServer
+        return Metrics(
+            txBytes = srv?.getTxBytes() ?: 0L,
+            rxBytes = srv?.getRxBytes() ?: 0L,
+            rttMs = lastRttMs.get(),
+            activeStreams = srv?.getActiveStreamCount() ?: 0,
+        )
+    }
 
     fun start() {
         stopped.set(false)
         offerSent.set(false)
         answerApplied.set(false)
         relayCandidates.set(0)
+        pingTimestamps.clear()
+        lastRttMs.set(-1L)
         onState(State.CONNECTING, "Autenticando en toDus...")
         try {
             log("[auth] solicitando JWT para ${params.clientPhone}...")
@@ -255,7 +280,13 @@ class RtcVpnEngine(
                 buffer.data.get(data)
                 FrameCodec.decodeAll(data) { frame ->
                     when (frame.type) {
-                        FrameCodec.TYPE_PONG -> Unit
+                        FrameCodec.TYPE_PONG -> {
+                            val sentAt = pingTimestamps.poll()
+                            if (sentAt != null) {
+                                val rtt = (SystemClock.elapsedRealtime() - sentAt).coerceAtLeast(0L)
+                                lastRttMs.set(rtt)
+                            }
+                        }
                         else -> socksServer?.onRemoteFrame(frame)
                     }
                 }
@@ -357,14 +388,24 @@ class RtcVpnEngine(
         try {
             scheduler?.scheduleAtFixedRate({
                 if (!stopped.get()) {
-                    sendFrame(FrameCodec.TYPE_PING, 0L, ByteArray(0))
+                    sendPing()
                 }
-            }, 25L, 25L, TimeUnit.SECONDS)
+            }, 1L, 10L, TimeUnit.SECONDS)
         } catch (e: Exception) {
             log("[rtc] aviso programando PING: ${e.message}")
         }
 
         onState(State.CONNECTED, "Conectado (SOCKS5 127.0.0.1:${params.socksPort})")
+    }
+
+    private fun sendPing() {
+        while (pingTimestamps.size >= 8) {
+            pingTimestamps.poll()
+        }
+        val sentAt = SystemClock.elapsedRealtime()
+        if (sendFrame(FrameCodec.TYPE_PING, 0L, ByteArray(0))) {
+            pingTimestamps.add(sentAt)
+        }
     }
 
     private fun sendFrame(type: Byte, sid: Long, payload: ByteArray): Boolean {
