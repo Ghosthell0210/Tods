@@ -99,10 +99,24 @@ jobs:
           count=0
           for apk in app/build/outputs/apk/release/*.apk; do
             [ -f "$apk" ] || continue
-            output=$("$APKSIGNER" verify --print-certs "$apk")
-            fingerprint=$(printf '%s\n' "$output" | awk -F': ' '/Signer #1 certificate SHA-256 digest:/ {print $2; exit}')
-            if [ -z "$fingerprint" ]; then echo "::error::Certificado no verificable"; exit 1; fi
-            if [ -n "$expected" ] && [ "$fingerprint" != "$expected" ]; then echo "::error::Los APK tienen certificados distintos"; exit 1; fi
+            # apksigner puede escribir el resumen en stderr; combinar ambos flujos.
+            if ! output=$("$APKSIGNER" verify --verbose --print-certs "$apk" 2>&1); then
+              printf '%s\n' "$output"
+              echo "::error::apksigner no pudo verificar $(basename "$apk")"
+              exit 1
+            fi
+            # Extraer el SHA-256 de la línea del certificado, tolerando espacios y dos puntos.
+            digest_line=$(printf '%s\n' "$output" | grep -i 'SHA-256' | head -n 1 || true)
+            fingerprint=$(printf '%s\n' "$digest_line" | sed -E 's/.*SHA-256[^:]*:[[:space:]]*//I' | tr -cd '[:xdigit:]' | tr '[:upper:]' '[:lower:]')
+            if [ "${#fingerprint}" -ne 64 ]; then
+              printf '%s\n' "$output"
+              echo "::error::No se pudo extraer una huella SHA-256 válida de $(basename "$apk")"
+              exit 1
+            fi
+            if [ -n "$expected" ] && [ "$fingerprint" != "$expected" ]; then
+              echo "::error::Los APK tienen certificados distintos"
+              exit 1
+            fi
             expected="$fingerprint"
             count=$((count + 1))
             echo "Firma verificada: $(basename "$apk")"
