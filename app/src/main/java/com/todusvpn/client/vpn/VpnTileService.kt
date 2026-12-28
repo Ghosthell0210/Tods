@@ -39,6 +39,7 @@ class VpnTileService : TileService(), RtcVpnService.Companion.UiListener {
             val stopIntent = Intent(this, RtcVpnService::class.java).apply {
                 action = RtcVpnService.ACTION_STOP
             }
+            RtcVpnService.logEvent("[tile] desconexión solicitada desde mosaico rápido")
             startService(stopIntent)
             updateTile(RtcVpnEngine.State.DISCONNECTED, "Desconectado")
             return
@@ -59,6 +60,9 @@ class VpnTileService : TileService(), RtcVpnService.Companion.UiListener {
         val needsVpnPermission = mode == RtcVpnService.MODE_VPN && VpnService.prepare(this) != null
 
         if (!validPhones || !validPort || clientSecret.isBlank() || needsVpnPermission) {
+            RtcVpnService.logEvent(
+                "[tile] abriendo app (phonesOk=$validPhones portOk=$validPort secretOk=${clientSecret.isNotBlank()} needsVpnPerm=$needsVpnPermission)"
+            )
             openMainActivity()
             return
         }
@@ -76,6 +80,7 @@ class VpnTileService : TileService(), RtcVpnService.Companion.UiListener {
             putExtra(RtcVpnService.EXTRA_AUTO_RECONNECT, autoReconnect)
             putStringArrayListExtra(RtcVpnService.EXTRA_EXCLUDED_APPS, ArrayList(excluded))
         }
+        RtcVpnService.logEvent("[tile] iniciando VPN modo=$mode port=$port excluidas=${excluded.size}")
         ContextCompat.startForegroundService(this, startIntent)
         updateTile(RtcVpnEngine.State.CONNECTING, "Conectando…")
     }

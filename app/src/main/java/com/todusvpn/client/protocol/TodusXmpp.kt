@@ -43,9 +43,13 @@ class TodusXmpp(
     var onDisconnected: ((reason: String) -> Unit)? = null
 
     fun connect(timeoutMs: Int = 15000) {
+        val totalStartNs = System.nanoTime()
+        log("[xmpp] TCP conectando a $host:$port (timeout=${timeoutMs}ms, verifyTls=$verifyTls)...")
         val raw = Socket()
         raw.tcpNoDelay = true
         raw.connect(InetSocketAddress(host, port), timeoutMs)
+        val tcpMs = (System.nanoTime() - totalStartNs) / 1_000_000L
+        log("[xmpp] TCP conectado (${raw.remoteSocketAddress}) en ${tcpMs}ms")
 
         val factory = if (verifyTls) {
             SSLSocketFactory.getDefault() as SSLSocketFactory
@@ -53,40 +57,57 @@ class TodusXmpp(
             createUnsafeSslFactory()
         }
 
+        val tlsStartNs = System.nanoTime()
         val ssl = factory.createSocket(raw, host, port, true) as SSLSocket
         ssl.soTimeout = 1000
         ssl.startHandshake()
         socket = ssl
+        val tlsMs = (System.nanoTime() - tlsStartNs) / 1_000_000L
+        log("[xmpp] TLS OK (${ssl.session.protocol} / ${ssl.session.cipherSuite}) en ${tlsMs}ms")
 
+        log("[xmpp] -> stream #1 abierto (o='$host')")
         sendRaw("<stream:stream xmlns='jc' o='$host' xmlns:stream='x1' v='1.0'>")
-        waitFor(listOf("<stream:features"), 15000)
+        val feat1 = waitFor(listOf("<stream:features"), 15000)
+        log("[xmpp] <- features #1 (${feat1.length} chars)")
 
         val plainBytes = "\u0000$phone\u0000$jwt".toByteArray(StandardCharsets.UTF_8)
         val authB64 = Base64.encodeToString(plainBytes, Base64.NO_WRAP)
+        log("[xmpp] -> auth PLAIN (payload=${authB64.length} chars base64, credenciales ocultas)")
         sendRaw("<ah xmlns='ah:ns' e='PLAIN'>$authB64</ah>")
 
         val authRes = waitFor(listOf("<ok", "<not-authorized", "<failure"), 15000)
         val tailAfterOk = authRes.substringAfter("<ok", authRes)
         if (tailAfterOk.contains("<not-authorized") || authRes.contains("<failure")) {
+            log("[xmpp] <- auth rechazada (${authRes.length} chars)")
             throw IllegalStateException("Autenticación XMPP rechazada: ${authRes.takeLast(200)}")
         }
+        log("[xmpp] <- auth <ok> recibida")
 
+        log("[xmpp] -> stream #2 abierto")
         sendRaw("<stream:stream xmlns='jc' o='$host' xmlns:stream='x1' v='1.0'>")
-        waitFor(listOf("<stream:features"), 15000)
-        sendRaw("<iq i='${randomId(12)}' t='set'><b1 xmlns='x4'><re>$resource</re></b1></iq>")
+        val feat2 = waitFor(listOf("<stream:features"), 15000)
+        log("[xmpp] <- features #2 (${feat2.length} chars)")
+
+        val bindId = randomId(12)
+        sendRaw("<iq i='$bindId' t='set'><b1 xmlns='x4'><re>$resource</re></b1></iq>")
         sendRaw("<p/>")
+        log("[xmpp] -> bind recurso '$resource' (iq=$bindId) y presencia <p/>")
 
         running = true
         readerThread = thread(start = true, isDaemon = true, name = "todus-xmpp-reader") {
             readLoop()
         }
-        log("[xmpp] conectado como $fullJid")
+        val totalMs = (System.nanoTime() - totalStartNs) / 1_000_000L
+        log("[xmpp] conectado y escuchando como $fullJid (total=${totalMs}ms)")
     }
 
     fun sendMessage(toJid: String, body: String) {
+        val cmdTag = body.substringBefore(':').take(20)
+        val msgId = randomId(16)
         val escaped = xmlEscape(body)
-        val stanza = "<m o='$toJid' t='c' i='${randomId(16)}' xmlns='jc'><k xmlns='x8'/><b>$escaped</b></m>"
+        val stanza = "<m o='$toJid' t='c' i='$msgId' xmlns='jc'><k xmlns='x8'/><b>$escaped</b></m>"
         sendRaw(stanza)
+        log("[xmpp] -> <m> id=$msgId tag=$cmdTag len=${body.length} to=$toJid")
     }
 
     private fun sendRaw(data: String) {
@@ -144,11 +165,12 @@ class TodusXmpp(
                 if (nowNs - lastPingNs > pingIntervalNs) {
                     sendRaw(" ")
                     lastPingNs = nowNs
+                    log("[xmpp] -> keepalive enviado (30s)")
                 }
             } catch (e: Exception) {
                 if (running) {
                     val reason = e.message ?: e.javaClass.simpleName
-                    log("[xmpp] reader terminó: $reason")
+                    log("[xmpp] reader terminó (${e.javaClass.simpleName}): $reason")
                     running = false
                     onDisconnected?.invoke(reason)
                 }
@@ -166,6 +188,7 @@ class TodusXmpp(
             val match = TAG_START_REGEX.find(snapshot, cursor)
             if (match == null) {
                 if (totalLen - cursor > 200_000) {
+                    log("[xmpp] aviso: buffer sin stanza >200KB (${totalLen - cursor} chars), limpiando")
                     cursor = totalLen
                 }
                 break
@@ -178,6 +201,10 @@ class TodusXmpp(
             if (headEnd < 0) break
 
             if (tag == "presence" || (headEnd > cursor && snapshot[headEnd - 1] == '/')) {
+                val len = headEnd + 1 - cursor
+                if (tag == "iq") {
+                    log("[xmpp] <- <$tag/> (${len} chars)")
+                }
                 cursor = headEnd + 1
                 continue
             }
@@ -193,12 +220,18 @@ class TodusXmpp(
                     val fromJid = FROM_REGEX.find(elem)?.groupValues?.get(1)
                         ?: TO_REGEX.find(elem)?.groupValues?.get(1)
                         ?: ""
+                    val cmdTag = body.substringBefore(':').take(20)
+                    log("[xmpp] <- <m> tag=$cmdTag len=${body.length} from=$fromJid")
                     try {
                         onMessage?.invoke(body, fromJid, elem)
                     } catch (e: Exception) {
                         log("[xmpp] error en onMessage: ${e.message}")
                     }
+                } else {
+                    log("[xmpp] <- <m> sin <body> (${elem.length} chars)")
                 }
+            } else if (tag == "iq") {
+                log("[xmpp] <- <iq> (${elemEnd - cursor} chars)")
             }
             cursor = elemEnd
         }
@@ -217,12 +250,16 @@ class TodusXmpp(
         if (wasRunning) {
             try {
                 sendRaw("</stream:stream>")
+                log("[xmpp] -> </stream:stream> enviado")
             } catch (e: Exception) {
                 log("[xmpp] aviso enviando cierre de stream: ${e.message}")
             }
         }
         try {
             socket?.close()
+            if (wasRunning) {
+                log("[xmpp] socket cerrado")
+            }
         } catch (e: Exception) {
             log("[xmpp] aviso cerrando socket: ${e.message}")
         }

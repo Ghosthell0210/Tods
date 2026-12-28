@@ -75,9 +75,13 @@ class RtcVpnEngine(
     private val offerSent = AtomicBoolean(false)
     private val answerApplied = AtomicBoolean(false)
     private val relayCandidates = AtomicInteger(0)
+    private val srflxCandidates = AtomicInteger(0)
+    private val hostCandidates = AtomicInteger(0)
     private val stopped = AtomicBoolean(false)
     private val pingTimestamps = ConcurrentLinkedQueue<Long>()
     private val lastRttMs = AtomicLong(-1L)
+    private var gatherStartNs: Long = 0L
+    private var lastLoggedBufferedBucket: Long = 0L
 
     fun getMetrics(): Metrics {
         val srv = socksServer
@@ -94,14 +98,20 @@ class RtcVpnEngine(
         offerSent.set(false)
         answerApplied.set(false)
         relayCandidates.set(0)
+        srflxCandidates.set(0)
+        hostCandidates.set(0)
+        gatherStartNs = 0L
+        lastLoggedBufferedBucket = 0L
         pingTimestamps.clear()
         lastRttMs.set(-1L)
         onState(State.CONNECTING, "Autenticando en toDus...")
         try {
-            log("[auth] solicitando JWT para ${params.clientPhone}...")
-            val jwt = TodusAuth.fetchToken(params.clientPhone, params.clientSecret)
+            val authStartNs = System.nanoTime()
+            log("[auth] iniciando obtención de JWT (suffix=${params.clientSuffix}, verifyXmppTls=${params.verifyXmppTls})")
+            val jwt = TodusAuth.fetchToken(params.clientPhone, params.clientSecret, log = log)
             if (stopped.get()) return
-            log("[auth] JWT obtenido (${jwt.length} chars)")
+            val authMs = (System.nanoTime() - authStartNs) / 1_000_000L
+            log("[auth] JWT listo (${jwt.length} chars en ${authMs}ms)")
 
             onState(State.CONNECTING, "Conectando XMPP...")
             val client = TodusXmpp(
@@ -175,7 +185,8 @@ class RtcVpnEngine(
             }
             val username = turn.getString("username")
             val password = turn.getString("password")
-            log("[turn] ${urls.size} URIs recibidas de $serverJid")
+            val safeUris = urls.joinToString(", ") { it.substringBefore('?') }
+            log("[turn] ${urls.size} URIs recibidas de $serverJid: [$safeUris] (userLen=${username.length}, passLen=${password.length})")
 
             onState(State.CONNECTING, "Negociando WebRTC (relay-only)...")
             initWebRtc(urls, username, password)
@@ -188,16 +199,22 @@ class RtcVpnEngine(
         offerSent.set(false)
         answerApplied.set(false)
         relayCandidates.set(0)
+        srflxCandidates.set(0)
+        hostCandidates.set(0)
+        gatherStartNs = 0L
+        lastLoggedBufferedBucket = 0L
 
         if (webrtcInitialized.compareAndSet(false, true)) {
             PeerConnectionFactory.initialize(
                 PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
                     .createInitializationOptions()
             )
+            log("[rtc] PeerConnectionFactory inicializado")
         }
         val pcf = PeerConnectionFactory.builder().createPeerConnectionFactory()
         factory = pcf
         scheduler = Executors.newSingleThreadScheduledExecutor()
+        log("[rtc] PeerConnectionFactory creado (iceTransportsType=RELAY)")
 
         val iceServers = listOf(
             PeerConnection.IceServer.builder(turnUrls)
@@ -211,7 +228,9 @@ class RtcVpnEngine(
         }
 
         val peer = pcf.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
-            override fun onSignalingChange(newState: PeerConnection.SignalingState?) {}
+            override fun onSignalingChange(newState: PeerConnection.SignalingState?) {
+                log("[pc] signalingState=$newState")
+            }
 
             override fun onIceConnectionChange(newState: PeerConnection.IceConnectionState?) {
                 log("[pc] iceState=$newState")
@@ -222,30 +241,60 @@ class RtcVpnEngine(
                 }
             }
 
-            override fun onIceConnectionReceivingChange(receiving: Boolean) {}
+            override fun onIceConnectionReceivingChange(receiving: Boolean) {
+                log("[pc] iceReceiving=$receiving")
+            }
 
             override fun onIceGatheringChange(newState: PeerConnection.IceGatheringState?) {
-                log("[pc] gather=$newState (relay=${relayCandidates.get()})")
+                val elapsed = if (gatherStartNs > 0L) "${(System.nanoTime() - gatherStartNs) / 1_000_000L}ms" else "--"
+                log(
+                    "[pc] gather=$newState (relay=${relayCandidates.get()}, srflx=${srflxCandidates.get()}, " +
+                        "host=${hostCandidates.get()}, t=$elapsed)"
+                )
                 if (newState == PeerConnection.IceGatheringState.COMPLETE) {
                     sendOfferOnce(fromTimeout = false)
                 }
             }
 
             override fun onIceCandidate(candidate: IceCandidate?) {
-                if (candidate?.sdp?.contains(" typ relay") == true) {
-                    val count = relayCandidates.incrementAndGet()
-                    if (count == 1) {
-                        log("[pc] primer candidato relay obtenido")
-                    }
+                val sdp = candidate?.sdp ?: return
+                val parts = sdp.trim().split(' ')
+                val proto = parts.getOrNull(2) ?: "?"
+                val addr = parts.getOrNull(4) ?: "?"
+                val port = parts.getOrNull(5) ?: "?"
+                val typIdx = parts.indexOf("typ")
+                val candType = if (typIdx >= 0 && typIdx + 1 < parts.size) parts[typIdx + 1] else "unknown"
+                when (candType) {
+                    "relay" -> relayCandidates.incrementAndGet()
+                    "srflx" -> srflxCandidates.incrementAndGet()
+                    "host" -> hostCandidates.incrementAndGet()
                 }
+                log("[pc] candidato #$candType $proto $addr:$port (relay=${relayCandidates.get()})")
             }
 
-            override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
-            override fun onAddStream(stream: MediaStream?) {}
-            override fun onRemoveStream(stream: MediaStream?) {}
-            override fun onDataChannel(dataChannel: DataChannel?) {}
-            override fun onRenegotiationNeeded() {}
-            override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {}
+            override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {
+                log("[pc] candidatos eliminados: ${candidates?.size ?: 0}")
+            }
+
+            override fun onAddStream(stream: MediaStream?) {
+                log("[pc] onAddStream (no esperado): ${stream?.id}")
+            }
+
+            override fun onRemoveStream(stream: MediaStream?) {
+                log("[pc] onRemoveStream: ${stream?.id}")
+            }
+
+            override fun onDataChannel(dataChannel: DataChannel?) {
+                log("[pc] onDataChannel remoto: label=${dataChannel?.label()} id=${dataChannel?.id()}")
+            }
+
+            override fun onRenegotiationNeeded() {
+                log("[pc] renegotiationNeeded")
+            }
+
+            override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
+                log("[pc] onAddTrack (no esperado): ${receiver?.id()}")
+            }
         }) ?: throw IllegalStateException("No se pudo crear PeerConnection")
 
         pc = peer
@@ -253,12 +302,26 @@ class RtcVpnEngine(
         val dcInit = DataChannel.Init().apply { ordered = true }
         val channel = peer.createDataChannel("todus-vpn", dcInit)
         dc = channel
+        log("[dc] creado label='${channel.label()}' ordered=${dcInit.ordered} id=${channel.id()}")
         channel.registerObserver(object : DataChannel.Observer {
-            override fun onBufferedAmountChange(previousAmount: Long) {}
+            override fun onBufferedAmountChange(previousAmount: Long) {
+                val cur = try { channel.bufferedAmount() } catch (_: Exception) { 0L }
+                val bucket = when {
+                    cur >= 262_144L -> 262_144L
+                    cur >= 65_536L -> 65_536L
+                    cur >= 16_384L -> 16_384L
+                    else -> 0L
+                }
+                if (bucket != lastLoggedBufferedBucket) {
+                    lastLoggedBufferedBucket = bucket
+                    log("[dc] bufferedAmount=${cur}B (antes=${previousAmount}B)")
+                }
+            }
 
             override fun onStateChange() {
                 val st = channel.state()
-                log("[dc] state=$st")
+                val bufAmt = try { channel.bufferedAmount() } catch (_: Exception) { -1L }
+                log("[dc] state=$st (buffered=${bufAmt}B)")
                 when (st) {
                     DataChannel.State.OPEN -> {
                         thread(start = true, isDaemon = true, name = "rtcvpn-dc-open") {
@@ -276,7 +339,10 @@ class RtcVpnEngine(
             }
 
             override fun onMessage(buffer: DataChannel.Buffer) {
-                if (!buffer.binary) return
+                if (!buffer.binary) {
+                    log("[dc] aviso: mensaje de texto no binario ignorado (${buffer.data.remaining()}B)")
+                    return
+                }
                 val data = ByteArray(buffer.data.remaining())
                 buffer.data.get(data)
                 FrameCodec.decodeAll(data) { frame ->
@@ -286,6 +352,9 @@ class RtcVpnEngine(
                             if (sentAt != null) {
                                 val rtt = (SystemClock.elapsedRealtime() - sentAt).coerceAtLeast(0L)
                                 lastRttMs.set(rtt)
+                                log("[rtc] <- PONG rtt=${rtt}ms (pendientes=${pingTimestamps.size})")
+                            } else {
+                                log("[rtc] <- PONG sin PING previo")
                             }
                         }
                         else -> socksServer?.onRemoteFrame(frame)
@@ -294,13 +363,21 @@ class RtcVpnEngine(
             }
         })
 
+        val offerStartNs = System.nanoTime()
+        log("[rtc] createOffer iniciado...")
         peer.createOffer(object : SdpObserver {
             override fun onCreateSuccess(desc: SessionDescription?) {
                 if (desc == null || stopped.get()) return
+                val lines = desc.description.lineSequence().count()
+                val createMs = (System.nanoTime() - offerStartNs) / 1_000_000L
+                log("[rtc] createOffer OK (${desc.description.length} chars, $lines líneas en ${createMs}ms)")
+                val setLocalStartNs = System.nanoTime()
                 peer.setLocalDescription(object : SdpObserver {
                     override fun onCreateSuccess(p0: SessionDescription?) {}
                     override fun onSetSuccess() {
-                        log("[rtc] localDescription listo, reuniendo candidatos relay...")
+                        val setMs = (System.nanoTime() - setLocalStartNs) / 1_000_000L
+                        gatherStartNs = System.nanoTime()
+                        log("[rtc] setLocalDescription OK (${setMs}ms), reuniendo candidatos relay (timeout 8s)...")
                         // Iniciar el timeout de 8s SOLO después de que localDescription existe
                         try {
                             scheduler?.schedule({ sendOfferOnce(fromTimeout = true) }, 8, TimeUnit.SECONDS)
@@ -331,17 +408,25 @@ class RtcVpnEngine(
             }
             return
         }
-        val relayCount = sdp.lineSequence().count { it.startsWith("a=candidate:") && it.contains(" typ relay") }
+        val candLines = sdp.lineSequence().filter { it.startsWith("a=candidate:") && it.contains(" typ relay") }.toList()
+        val relayCount = candLines.size
         if (relayCount == 0) {
             if (fromTimeout) {
                 failAsync("[rtc] 0 candidatos relay reunidos; verifica TURN/red", "Sin candidatos relay TURN")
             }
             return
         }
+        val udpCount = candLines.count { it.contains(" udp ", ignoreCase = true) }
+        val tcpCount = candLines.count { it.contains(" tcp ", ignoreCase = true) }
         // Solo bloquear offerSent cuando ya tenemos un SDP válido con candidatos relay
         if (!offerSent.compareAndSet(false, true)) return
         val client = xmpp ?: return
-        log("[rtc] enviando OFFER (${sdp.length} chars, relay=$relayCount) -> $serverJid")
+        val trigger = if (fromTimeout) "timeout-8s" else "gather-complete"
+        val gatherMs = if (gatherStartNs > 0L) (System.nanoTime() - gatherStartNs) / 1_000_000L else -1L
+        log(
+            "[rtc] enviando OFFER (${sdp.length} chars, relay=$relayCount [udp=$udpCount, tcp=$tcpCount], " +
+                "trigger=$trigger, gather=${gatherMs}ms) -> $serverJid"
+        )
         client.sendMessage(serverJid, "OFFER:$sdp")
     }
 
@@ -355,12 +440,16 @@ class RtcVpnEngine(
             return
         }
         val peer = pc ?: return
-        log("[rtc] ANSWER recibido (${sdp.length} chars)")
+        val lines = sdp.lineSequence().count()
+        val relayInAnswer = sdp.lineSequence().count { it.startsWith("a=candidate:") && it.contains(" typ relay") }
+        log("[rtc] ANSWER recibido (${sdp.length} chars, $lines líneas, relay=$relayInAnswer)")
+        val setRemoteStartNs = System.nanoTime()
         val remote = SessionDescription(SessionDescription.Type.ANSWER, sdp)
         peer.setRemoteDescription(object : SdpObserver {
             override fun onCreateSuccess(p0: SessionDescription?) {}
             override fun onSetSuccess() {
-                log("[rtc] setRemoteDescription(ANSWER) OK")
+                val ms = (System.nanoTime() - setRemoteStartNs) / 1_000_000L
+                log("[rtc] setRemoteDescription(ANSWER) OK (${ms}ms)")
             }
             override fun onCreateFailure(error: String?) {}
             override fun onSetFailure(error: String?) {
@@ -407,6 +496,10 @@ class RtcVpnEngine(
         val sentAt = SystemClock.elapsedRealtime()
         if (sendFrame(FrameCodec.TYPE_PING, 0L, EMPTY_BYTES, 0)) {
             pingTimestamps.add(sentAt)
+            val bufAmt = try { dc?.bufferedAmount() ?: -1L } catch (_: Exception) { -1L }
+            log("[rtc] -> PING enviado (pendientes=${pingTimestamps.size}, buffered=${bufAmt}B)")
+        } else {
+            log("[rtc] aviso: fallo enviando PING (canal no listo)")
         }
     }
 
@@ -424,6 +517,7 @@ class RtcVpnEngine(
                         val slice = if (offset == 0) payload else payload.copyOfRange(offset, end)
                         val encoded = FrameCodec.encode(type, sid, slice, chunkLen)
                         if (!channel.send(DataChannel.Buffer(ByteBuffer.wrap(encoded), true))) {
+                            log("[dc] aviso: channel.send devolvió false (sid=$sid, chunk=${chunkLen}B)")
                             return@synchronized false
                         }
                         offset = end
@@ -431,10 +525,14 @@ class RtcVpnEngine(
                     true
                 } else {
                     val encoded = FrameCodec.encode(type, sid, payload, safeLen)
-                    channel.send(DataChannel.Buffer(ByteBuffer.wrap(encoded), true))
+                    val ok = channel.send(DataChannel.Buffer(ByteBuffer.wrap(encoded), true))
+                    if (!ok) {
+                        log("[dc] aviso: channel.send devolvió false (type=${type.toInt() and 0xFF}, sid=$sid, len=${safeLen}B)")
+                    }
+                    ok
                 }
             } catch (e: Exception) {
-                log("[dc] send error: ${e.message}")
+                log("[dc] send error (${e.javaClass.simpleName}): ${e.message}")
                 false
             }
         }
@@ -442,27 +540,34 @@ class RtcVpnEngine(
 
     fun stop(notifyDisconnected: Boolean = true) {
         if (!stopped.compareAndSet(false, true)) return
+        val stopStartNs = System.nanoTime()
+        log("[rtc] deteniendo motor (notifyDisconnected=$notifyDisconnected)...")
         scheduler?.shutdownNow()
         scheduler = null
         socksServer?.close()
         socksServer = null
         try {
             dc?.close()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            log("[dc] aviso cerrando DataChannel: ${e.message}")
         }
         dc = null
         try {
             pc?.close()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            log("[pc] aviso cerrando PeerConnection: ${e.message}")
         }
         pc = null
         try {
             factory?.dispose()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            log("[rtc] aviso liberando PeerConnectionFactory: ${e.message}")
         }
         factory = null
         xmpp?.close()
         xmpp = null
+        val stopMs = (System.nanoTime() - stopStartNs) / 1_000_000L
+        log("[rtc] motor detenido completamente en ${stopMs}ms")
         if (notifyDisconnected) {
             onState(State.DISCONNECTED, "Desconectado")
         }

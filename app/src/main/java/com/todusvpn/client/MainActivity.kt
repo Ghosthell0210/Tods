@@ -138,19 +138,28 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
     private var uiNetCallback: ConnectivityManager.NetworkCallback? = null
     private var renderedTotalCount = 0
     private var renderedFilteredCount = 0
+    private var logRefreshPending = false
+    private val logRefreshRunnable = Runnable {
+        logRefreshPending = false
+        if (isStarted && !isFinishing && !isDestroyed && tabLogs.visibility == View.VISIBLE) {
+            renderLogs(scrollToBottom = true)
+        }
+    }
 
     private val vpnPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             if (result.resultCode == RESULT_OK) {
+                RtcVpnService.logEvent("[ui] permiso VPN concedido")
                 startServiceWithInputs()
             } else {
+                RtcVpnService.logEvent("[ui] permiso VPN denegado por el usuario")
                 Toast.makeText(this, "Se necesita permiso VPN para activar tun0", Toast.LENGTH_SHORT).show()
             }
         }
 
     private val notifPermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-            // Continuar aunque el usuario niegue la notificación
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            RtcVpnService.logEvent("[ui] permiso notificaciones: granted=$granted")
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -170,6 +179,7 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
             ?: prefs.getInt(KEY_ACTIVE_TAB, R.id.nav_vpn)
         showTab(initialTab)
         bottomNav.selectedItemId = initialTab
+        RtcVpnService.logEvent("[ui] app abierta (sdk=${Build.VERSION.SDK_INT}, modo=$selectedMode, tema=$themeMode)")
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -200,6 +210,8 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
 
     override fun onStop() {
         isStarted = false
+        scrollLogs.removeCallbacks(logRefreshRunnable)
+        logRefreshPending = false
         stopPulseAnimation()
         unregisterUiNetworkMonitor()
         RtcVpnService.removeListener(this)
@@ -288,6 +300,7 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
                 selectedMode = newMode
                 prefs.edit().putString("mode", selectedMode).apply()
                 updateModeNote()
+                RtcVpnService.logEvent("[ui] modo cambiado -> $selectedMode")
                 if (isVpnActive(RtcVpnService.currentState)) {
                     Toast.makeText(
                         this,
@@ -313,12 +326,14 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
         switchAutoReconnect.setOnCheckedChangeListener { _, checked ->
             if (!isUpdatingControls) {
                 prefs.edit().putBoolean("auto_reconnect", checked).apply()
+                RtcVpnService.logEvent("[ui] autoReconnect=$checked")
             }
         }
 
         switchVerifyTls.setOnCheckedChangeListener { _, checked ->
             if (!isUpdatingControls) {
                 prefs.edit().putBoolean("verify_tls", checked).apply()
+                RtcVpnService.logEvent("[ui] verifyTls=$checked")
             }
         }
 
@@ -335,6 +350,7 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
                     .putInt("theme_mode", themeMode)
                     .putInt(KEY_ACTIVE_TAB, bottomNav.selectedItemId)
                     .apply()
+                RtcVpnService.logEvent("[ui] tema cambiado -> $themeMode")
                 applyNightMode(themeMode)
             }
         }
@@ -361,6 +377,7 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
             val safeText = RtcVpnService.maskSensitiveForExport(filtered.joinToString("\n"))
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("ToDus VPN logs", safeText))
+            RtcVpnService.logEvent("[ui] logs copiados (${filtered.size} líneas, filtro=$currentFilter)")
             Toast.makeText(this, "Logs copiados (tokens enmascarados)", Toast.LENGTH_SHORT).show()
         }
 
@@ -376,6 +393,7 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
                 putExtra(Intent.EXTRA_SUBJECT, "ToDus VPN - Registro")
                 putExtra(Intent.EXTRA_TEXT, safeText)
             }
+            RtcVpnService.logEvent("[ui] compartiendo logs (${filtered.size} líneas, filtro=$currentFilter)")
             startActivity(Intent.createChooser(sendIntent, "Compartir logs"))
         }
 
@@ -463,7 +481,7 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
                     }
                 }
             } catch (e: Exception) {
-                android.util.Log.w("MainActivity", "JSON de perfiles inválido; se reconstruye: ${e.message}")
+                RtcVpnService.logEvent("[ui] aviso: JSON de perfiles inválido, reconstruyendo (${e.message})")
             }
         }
         if (parsed.isEmpty()) {
@@ -536,6 +554,7 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
                 activeProfileId = profile.id
                 saveProfiles()
                 renderProfiles()
+                RtcVpnService.logEvent("[ui] perfil activo -> '${profile.alias}' (${RtcVpnService.maskPhone(profile.serverPhone)})")
                 if (isVpnActive(RtcVpnService.currentState)) {
                     Toast.makeText(
                         this,
@@ -559,6 +578,7 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
                 }
                 saveProfiles()
                 renderProfiles()
+                RtcVpnService.logEvent("[ui] perfil eliminado -> '${profile.alias}'")
             }
 
             containerProfiles.addView(row)
@@ -576,6 +596,7 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
                 saveProfiles()
                 renderProfiles()
                 dialog.dismiss()
+                RtcVpnService.logEvent("[ui] perfil rápido -> '${chosen.alias}' (${RtcVpnService.maskPhone(chosen.serverPhone)})")
                 if (isVpnActive(RtcVpnService.currentState)) {
                     Toast.makeText(
                         this,
@@ -673,6 +694,7 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
         if (selectedMode == RtcVpnService.MODE_VPN) {
             val prep = VpnService.prepare(this)
             if (prep != null) {
+                RtcVpnService.logEvent("[ui] solicitando permiso VPN del sistema")
                 vpnPermissionLauncher.launch(prep)
                 return
             }
@@ -682,6 +704,7 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
 
     private fun startServiceWithInputs() {
         val serverPhone = getActiveProfile()?.serverPhone.orEmpty().trim()
+        val port = inputSocksPort.text?.toString()?.toIntOrNull() ?: 1080
         val intent = Intent(this, RtcVpnService::class.java).apply {
             action = RtcVpnService.ACTION_START
             putExtra(RtcVpnService.EXTRA_CLIENT_PHONE, inputClientPhone.text?.toString().orEmpty().trim())
@@ -690,15 +713,17 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
             putExtra(RtcVpnService.EXTRA_CLIENT_SUFFIX, "_Android")
             putExtra(RtcVpnService.EXTRA_SERVER_SUFFIX, "_Server")
             putExtra(RtcVpnService.EXTRA_VERIFY_TLS, switchVerifyTls.isChecked)
-            putExtra(RtcVpnService.EXTRA_SOCKS_PORT, inputSocksPort.text?.toString()?.toIntOrNull() ?: 1080)
+            putExtra(RtcVpnService.EXTRA_SOCKS_PORT, port)
             putExtra(RtcVpnService.EXTRA_MODE, selectedMode)
             putExtra(RtcVpnService.EXTRA_AUTO_RECONNECT, switchAutoReconnect.isChecked)
             putStringArrayListExtra(RtcVpnService.EXTRA_EXCLUDED_APPS, ArrayList(excludedPackages))
         }
+        RtcVpnService.logEvent("[ui] botón Conectar -> modo=$selectedMode port=$port excluidas=${excludedPackages.size}")
         ContextCompat.startForegroundService(this, intent)
     }
 
     private fun stopVpnService() {
+        RtcVpnService.logEvent("[ui] botón Desconectar")
         val intent = Intent(this, RtcVpnService::class.java).apply {
             action = RtcVpnService.ACTION_STOP
         }
@@ -723,6 +748,7 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
             Toast.makeText(this, "La app ya está excluida del ahorro de batería", Toast.LENGTH_SHORT).show()
             return
         }
+        RtcVpnService.logEvent("[ui] abriendo solicitud de exclusión de ahorro de batería")
         try {
             val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
                 data = Uri.parse("package:$packageName")
@@ -731,7 +757,8 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
         } catch (_: Exception) {
             try {
                 startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                RtcVpnService.logEvent("[ui] aviso: no se pudo abrir ajuste de batería (${e.message})")
                 Toast.makeText(this, "No se pudo abrir el ajuste de batería", Toast.LENGTH_SHORT).show()
             }
         }
@@ -953,6 +980,7 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
                 excludedPackages.clear()
                 prefs.edit().putStringSet("excluded_apps", emptySet()).apply()
                 updateExcludedButtonLabel()
+                RtcVpnService.logEvent("[ui] apps excluidas limpiadas")
                 Toast.makeText(this, "Se limpiaron las apps excluidas", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("Cancelar", null)
@@ -960,6 +988,7 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
                 excludedPackages = tempSelected
                 prefs.edit().putStringSet("excluded_apps", excludedPackages.toSet()).apply()
                 updateExcludedButtonLabel()
+                RtcVpnService.logEvent("[ui] apps excluidas guardadas (${excludedPackages.size})")
                 if (RtcVpnService.currentState == RtcVpnEngine.State.CONNECTED) {
                     Toast.makeText(this, "Guardado. Reconecta para aplicar al túnel.", Toast.LENGTH_SHORT).show()
                 }
@@ -1041,16 +1070,23 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
             state == RtcVpnEngine.State.RECONNECTING
 
     private fun matchesLogFilter(line: String, filter: LogFilter): Boolean {
-        val lower = line.lowercase(Locale.ROOT)
+        val body = if (line.length > 13 && line[2] == ':' && line[5] == ':' && line[8] == '.' && line[12] == ' ') {
+            line.substring(13)
+        } else {
+            line
+        }
+        val lower = body.lowercase(Locale.ROOT)
         return when (filter) {
             LogFilter.ALL -> true
-            LogFilter.VPN -> lower.startsWith("[vpn]") || lower.startsWith("[socks5]")
+            LogFilter.VPN -> lower.startsWith("[vpn]") || lower.startsWith("[socks5]") ||
+                lower.startsWith("[tile]") || lower.startsWith("[ui]")
             LogFilter.RTC -> lower.startsWith("[rtc]") || lower.startsWith("[pc]") ||
                 lower.startsWith("[dc]") || lower.startsWith("[turn]") || lower.startsWith("[sig]")
             LogFilter.XMPP -> lower.startsWith("[xmpp]") || lower.startsWith("[auth]")
             LogFilter.NET -> lower.startsWith("[net]")
             LogFilter.ERR -> lower.startsWith("[err]") || lower.contains("error") ||
-                lower.contains("fallo") || lower.contains("falló") || lower.contains("inválid")
+                lower.contains("fallo") || lower.contains("falló") || lower.contains("inválid") ||
+                lower.contains("timeout") || lower.contains("rechaz") || lower.contains("aviso")
         }
     }
 
@@ -1112,8 +1148,9 @@ class MainActivity : AppCompatActivity(), RtcVpnService.Companion.UiListener {
                         scrollLogs.post { scrollLogs.fullScroll(ScrollView.FOCUS_DOWN) }
                     }
                     updateLogCountLabel(renderedFilteredCount, renderedTotalCount)
-                } else {
-                    renderLogs(scrollToBottom = true)
+                } else if (!logRefreshPending) {
+                    logRefreshPending = true
+                    scrollLogs.postDelayed(logRefreshRunnable, 250L)
                 }
             } else {
                 txtLogCount.text = "$total líneas"

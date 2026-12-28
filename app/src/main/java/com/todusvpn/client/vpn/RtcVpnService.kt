@@ -14,11 +14,14 @@ import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.todusvpn.client.MainActivity
 import hev.htproxy.TProxyService
 import java.io.File
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
 import java.util.ArrayDeque
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
@@ -82,6 +85,7 @@ class RtcVpnService : VpnService() {
 
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var lastPhysicalNetworkId: Long = -1L
+    private var lastNetSummary: String = ""
     private var lostPhysicalNetwork = false
     private var channelCreated = false
     private var cachedOpenIntent: PendingIntent? = null
@@ -91,6 +95,7 @@ class RtcVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                appendLog("[vpn] ACTION_STOP recibido (desconexión manual)")
                 manualDisconnect.set(true)
                 cancelReconnect()
                 unregisterNetworkMonitor()
@@ -135,6 +140,16 @@ class RtcVpnService : VpnService() {
                     startForeground(NOTIF_ID, notif)
                 }
 
+                val pm = getSystemService(PowerManager::class.java)
+                val batteryExempt = pm?.isIgnoringBatteryOptimizations(packageName) == true
+                appendLog(
+                    "[vpn] ACTION_START modo=${cfg.mode} cliente=${maskPhone(cfg.clientPhone)} " +
+                        "server=${maskPhone(cfg.serverPhone)} port=${cfg.socksPort} " +
+                        "autoReconnect=${cfg.autoReconnect} verifyTls=${cfg.verifyTls} " +
+                        "excluidas=${cfg.excludedApps.size} bateriaSinRestriccion=$batteryExempt " +
+                        "red=${describePhysicalNetwork()}"
+                )
+
                 registerNetworkMonitor()
                 startConnection(cfg)
             }
@@ -153,7 +168,7 @@ class RtcVpnService : VpnService() {
         stopAll(notifyDisconnected = false)
         val sessionId = activeSessionId.incrementAndGet()
         appendLog(
-            "[vpn] iniciando modo=${cfg.mode} server=${cfg.serverPhone} " +
+            "[vpn] sesión #$sessionId iniciando modo=${cfg.mode} server=${maskPhone(cfg.serverPhone)} " +
                 "socks5=127.0.0.1:${cfg.socksPort} excluidas=${cfg.excludedApps.size}"
         )
 
@@ -243,8 +258,12 @@ class RtcVpnService : VpnService() {
     }
 
     private fun cancelReconnect() {
+        val hadPending = reconnectFuture != null
         reconnectFuture?.cancel(false)
         reconnectFuture = null
+        if (hadPending) {
+            appendLog("[net] reconexión pendiente cancelada")
+        }
     }
 
     private fun startMetricsLoop(sessionId: Long) {
@@ -285,6 +304,14 @@ class RtcVpnService : VpnService() {
                     val rttPart = if (m.rttMs >= 0L) " · ${m.rttMs} ms" else ""
                     updateNotification("↑ ${formatBytes(m.txBytes)} · ↓ ${formatBytes(m.rxBytes)}$rttPart")
                 }
+                if (metricsTick % 30 == 0) {
+                    val uptimeSec = ((now - connectedSinceMs) / 1000L).coerceAtLeast(0L)
+                    val rttText = if (m.rttMs >= 0L) "${m.rttMs}ms" else "--"
+                    appendLog(
+                        "[vpn] resumen ${uptimeSec}s: tx=${formatBytes(m.txBytes)} (${formatRate(txRate)}) " +
+                            "rx=${formatBytes(m.rxBytes)} (${formatRate(rxRate)}) rtt=$rttText tcp=${m.activeStreams}"
+                    )
+                }
             }, 1L, 1L, TimeUnit.SECONDS)
         } catch (e: Exception) {
             appendLog("[vpn] aviso iniciando métricas: ${e.message}")
@@ -317,6 +344,10 @@ class RtcVpnService : VpnService() {
                 lastPhysicalNetworkId = netId
                 val wasLost = lostPhysicalNetwork
                 lostPhysicalNetwork = false
+                val caps = cm.getNetworkCapabilities(network)
+                val summary = formatCapsSummary(caps)
+                lastNetSummary = summary
+                appendLog("[net] red física disponible id=${netId and 0xFFFF} [$summary]")
 
                 if (prevId == -1L && !wasLost) return
                 if (manualDisconnect.get()) return
@@ -325,7 +356,7 @@ class RtcVpnService : VpnService() {
 
                 val changed = prevId != -1L && prevId != netId
                 if (changed || wasLost) {
-                    appendLog("[net] red física ${if (changed) "cambió" else "recuperada"}")
+                    appendLog("[net] red física ${if (changed) "cambió" else "recuperada"} -> reconectar")
                     scheduleReconnect(
                         reason = if (changed) "cambio de red" else "red recuperada",
                         immediate = true,
@@ -333,10 +364,22 @@ class RtcVpnService : VpnService() {
                 }
             }
 
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                val summary = formatCapsSummary(caps)
+                if (summary != lastNetSummary) {
+                    lastNetSummary = summary
+                    appendLog("[net] capacidades red id=${network.networkHandle and 0xFFFF}: [$summary]")
+                }
+            }
+
             override fun onLost(network: Network) {
-                if (network.networkHandle == lastPhysicalNetworkId) {
+                val netId = network.networkHandle
+                if (netId == lastPhysicalNetworkId) {
                     lostPhysicalNetwork = true
-                    appendLog("[net] red física perdida")
+                    lastNetSummary = "Sin red"
+                    appendLog("[net] red física perdida id=${netId and 0xFFFF}")
+                } else {
+                    appendLog("[net] red secundaria perdida id=${netId and 0xFFFF}")
                 }
             }
         }
@@ -344,9 +387,35 @@ class RtcVpnService : VpnService() {
         try {
             cm.registerNetworkCallback(request, callback)
             networkCallback = callback
+            appendLog("[net] monitor de red física registrado")
         } catch (e: Exception) {
             appendLog("[net] aviso registrando monitor de red: ${e.message}")
         }
+    }
+
+    private fun formatCapsSummary(caps: NetworkCapabilities?): String {
+        if (caps == null) return "desconocida"
+        val transport = when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Datos"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+            else -> "Otra"
+        }
+        val valid = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        val metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        return "$transport, valid=$valid, metered=$metered"
+    }
+
+    private fun describePhysicalNetwork(): String {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return "desconocida"
+        @Suppress("DEPRECATION")
+        for (net in cm.allNetworks) {
+            val caps = cm.getNetworkCapabilities(net) ?: continue
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue
+            return formatCapsSummary(caps)
+        }
+        return "Sin red"
     }
 
     private fun unregisterNetworkMonitor() {
@@ -355,17 +424,21 @@ class RtcVpnService : VpnService() {
         try {
             val cm = getSystemService(ConnectivityManager::class.java)
             cm?.unregisterNetworkCallback(cb)
+            appendLog("[net] monitor de red física liberado")
         } catch (e: Exception) {
             appendLog("[net] aviso liberando monitor de red: ${e.message}")
         }
         lastPhysicalNetworkId = -1L
+        lastNetSummary = ""
         lostPhysicalNetwork = false
     }
 
     private fun startTunBridge(sessionId: Long, socksPort: Int, excludedApps: List<String>) {
         synchronized(tunLock) {
             if (activeSessionId.get() != sessionId || tunInterface != null) return
+            val startNs = System.nanoTime()
             try {
+                appendLog("[vpn] creando interfaz tun0 (mtu=8500, ipv4=198.18.0.1/15, dns=1.1.1.1, excluidas=${excludedApps.size})")
                 val builder = Builder()
                     .setSession("ToDus VPN Cliente")
                     .setMtu(8500)
@@ -375,13 +448,18 @@ class RtcVpnService : VpnService() {
                     // Obligatorio: auth/XMPP/TURN deben salir por la red física, nunca por tun0
                     .addDisallowedApplication(packageName)
 
+                var excludedOk = 0
                 for (pkg in excludedApps) {
                     if (pkg.isBlank() || pkg == packageName) continue
                     try {
                         builder.addDisallowedApplication(pkg)
+                        excludedOk++
                     } catch (_: PackageManager.NameNotFoundException) {
                         appendLog("[vpn] app excluida ya no existe: $pkg")
                     }
+                }
+                if (excludedOk > 0) {
+                    appendLog("[vpn] split-tunneling aplicado: $excludedOk app(s) excluida(s) + propia app")
                 }
 
                 val pfd = builder.establish()
@@ -390,6 +468,8 @@ class RtcVpnService : VpnService() {
                     return
                 }
                 tunInterface = pfd
+                val estMs = (System.nanoTime() - startNs) / 1_000_000L
+                appendLog("[vpn] builder.establish() OK (fd=${pfd.fd}, ${estMs}ms)")
 
                 val configFile = File(filesDir, "hev-socks5-tunnel.yml")
                 configFile.writeText(
@@ -415,6 +495,7 @@ class RtcVpnService : VpnService() {
                       log-level: warn
                     """.trimIndent()
                 )
+                appendLog("[vpn] config hev-socks5-tunnel.yml escrita (${configFile.length()}B)")
 
                 appendLog("[vpn] interfaz tun0 activa (hev-socks5-tunnel -> 127.0.0.1:$socksPort)")
                 tunnelThread = thread(start = true, isDaemon = true, name = "hev-tunnel") {
@@ -426,13 +507,16 @@ class RtcVpnService : VpnService() {
                     }
                 }
             } catch (e: Exception) {
-                appendLog("[vpn] error creando TUN: ${e.message}")
+                appendLog("[vpn] error creando TUN (${e.javaClass.simpleName}): ${e.message}")
             }
         }
     }
 
     private fun stopTunBridge() {
         synchronized(tunLock) {
+            val hadTun = tunInterface != null
+            if (!hadTun) return
+            appendLog("[vpn] deteniendo puente tun0...")
             try {
                 TProxyService.TProxyStopService()
             } catch (e: Throwable) {
@@ -440,6 +524,7 @@ class RtcVpnService : VpnService() {
             }
             try {
                 tunInterface?.close()
+                appendLog("[vpn] interfaz tun0 cerrada")
             } catch (e: Exception) {
                 appendLog("[vpn] aviso al cerrar tun0: ${e.message}")
             }
@@ -458,6 +543,7 @@ class RtcVpnService : VpnService() {
             currentState = RtcVpnEngine.State.DISCONNECTED
             currentStatusText = "Desconectado"
             notifyState(currentState, currentStatusText)
+            appendLog("[vpn] estado -> Desconectado")
         }
     }
 
@@ -472,6 +558,7 @@ class RtcVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        appendLog("[vpn] servicio destruyéndose (onDestroy)")
         manualDisconnect.set(true)
         cancelReconnect()
         unregisterNetworkMonitor()
@@ -565,8 +652,9 @@ class RtcVpnService : VpnService() {
         @Volatile
         var currentMetrics: MetricsSnapshot = MetricsSnapshot()
 
-        const val MAX_LOG_LINES = 250
+        const val MAX_LOG_LINES = 2000
 
+        private val LOG_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss.SSS")
         private val logLock = Any()
         private val logBuffer = ArrayDeque<String>(MAX_LOG_LINES)
         private val listeners = CopyOnWriteArrayList<UiListener>()
@@ -595,6 +683,17 @@ class RtcVpnService : VpnService() {
             }
         }
 
+        fun logEvent(line: String) = appendLog(line)
+
+        fun maskPhone(phone: String): String {
+            val clean = phone.trim()
+            return if (clean.length >= 6) {
+                "${clean.take(2)}****${clean.takeLast(4)}"
+            } else {
+                "****"
+            }
+        }
+
         fun formatBytes(bytes: Long): String {
             if (bytes < 1024L) return "$bytes B"
             val kb = bytes / 1024.0
@@ -607,19 +706,30 @@ class RtcVpnService : VpnService() {
         fun formatRate(bytesPerSec: Long): String = "${formatBytes(bytesPerSec.coerceAtLeast(0L))}/s"
 
         private val JWT_MASK_REGEX = Regex("eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+")
+        private val KV_SECRET_MASK_REGEX = Regex(
+            "(?i)(password|secret|token|credential|authorization)=([^&\\s,;\"]+)"
+        )
+        private val JSON_SECRET_MASK_REGEX = Regex(
+            "(?i)\"(password|secret|token|credential)\"\\s*:\\s*\"[^\"]*\""
+        )
 
-        fun maskSensitiveForExport(text: String): String =
-            JWT_MASK_REGEX.replace(text, "[JWT_OCULTO]")
+        fun maskSensitiveForExport(text: String): String {
+            val noJwt = JWT_MASK_REGEX.replace(text, "[JWT_OCULTO]")
+            val noKv = KV_SECRET_MASK_REGEX.replace(noJwt) { "${it.groupValues[1]}=[OCULTO]" }
+            return JSON_SECRET_MASK_REGEX.replace(noKv) { "\"${it.groupValues[1]}\":\"[OCULTO]\"" }
+        }
 
         private fun appendLog(line: String) {
+            val ts = LocalTime.now().format(LOG_TIME_FORMAT)
+            val stamped = "$ts ${maskSensitiveForExport(line)}"
             synchronized(logLock) {
                 while (logBuffer.size >= MAX_LOG_LINES) {
                     logBuffer.removeFirst()
                 }
-                logBuffer.addLast(line)
+                logBuffer.addLast(stamped)
             }
             for (l in listeners) {
-                l.onLogAppended(line)
+                l.onLogAppended(stamped)
             }
         }
 

@@ -26,12 +26,19 @@ object TodusAuth {
         return out.toByteArray()
     }
 
-    fun fetchToken(phone: String, secret: String, timeoutMs: Int = 25000): String {
+    fun fetchToken(
+        phone: String,
+        secret: String,
+        timeoutMs: Int = 25000,
+        log: (String) -> Unit = {},
+    ): String {
+        val startedNs = System.nanoTime()
         val body = ByteArrayOutputStream().apply {
             write(pbField(1, phone.toByteArray(StandardCharsets.UTF_8)))
             write(pbField(2, secret.toByteArray(StandardCharsets.UTF_8)))
         }.toByteArray()
 
+        log("[auth] POST $AUTH_URL (protobuf=${body.size}B, timeout=${timeoutMs}ms, secretLen=${secret.length})")
         val conn = (URL(AUTH_URL).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
@@ -57,8 +64,10 @@ object TodusAuth {
                 }
                 out.toByteArray()
             } ?: ByteArray(0)
+            val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
             val responseText = String(responseBytes, StandardCharsets.ISO_8859_1)
 
+            log("[auth] respuesta HTTP $code (${responseBytes.size}B en ${elapsedMs}ms)")
             if (code != 200) {
                 val safeErr = JWT_REGEX.replace(responseText.take(200), "[JWT_OCULTO]")
                 throw IllegalStateException("Auth HTTP $code: $safeErr")
@@ -66,7 +75,13 @@ object TodusAuth {
 
             val match = JWT_REGEX.find(responseText)
                 ?: throw IllegalStateException("La respuesta de auth no contiene un JWT válido")
+            log("[auth] JWT extraído correctamente (${match.value.length} chars)")
             return match.value
+        } catch (e: Exception) {
+            val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
+            val safeMsg = JWT_REGEX.replace(e.message ?: e.javaClass.simpleName, "[JWT_OCULTO]")
+            log("[auth] fallo tras ${elapsedMs}ms (${e.javaClass.simpleName}): $safeMsg")
+            throw e
         } finally {
             conn.disconnect()
         }
